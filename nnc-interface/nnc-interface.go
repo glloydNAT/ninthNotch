@@ -2,14 +2,16 @@ package main
 
 import (
 	"fmt"
+	"strconv"
 
 	codeengine "github.com/glloydNAT/ninthNotch/code-engine"
+	"github.com/glloydNAT/ninthNotch/fraction"
 )
 
 func main() {
 	fmt.Println("Hello, welcome to Ninth Notch")
 
-	/* textStr := "020008009019"
+	textStr := "020008009019"
 	fmt.Println(textStr)
 	textStr = "0." + textStr
 	fmt.Println(textStr)
@@ -27,7 +29,7 @@ func main() {
 	println(numerF)
 	println(denomF)
 	attempt1 := numerF / denomF
-	fmt.Println(attempt1) */
+	fmt.Println(attempt1)
 
 	testStr2 := "ab"
 	println(testStr2)
@@ -39,7 +41,7 @@ func main() {
 	strNum := codeengine.DecodeRat(numStr)
 	fmt.Println((strNum))
 
-	/*if err != nil {
+	if err != nil {
 		panic(err)
-	}*/
+	}
 }
