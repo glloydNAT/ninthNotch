@@ -2,6 +2,8 @@ package main
 
 import (
 	"fmt"
+
+	codeengine "github.com/ninthNotch/code-engine"
 )
 
 func main() {
@@ -30,11 +32,11 @@ func main() {
 	testStr2 := "ab"
 	println(testStr2)
 
-	numStr := ninthnotch.EncodeString(testStr2)
+	numStr := codeengine.EncodeString(testStr2)
 	numStrStr := numStr.String()
 	fmt.Println(numStrStr)
 
-	strNum := ninthnotch.DecodeRat(numStr)
+	strNum := codeengine.DecodeRat(numStr)
 	fmt.Println((strNum))
 
 	/*if err != nil {
