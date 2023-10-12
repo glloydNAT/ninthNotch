@@ -1,5 +1,11 @@
 # Ninth Notch Compression
 
+## Rename
+Rename: "Ninth Notch Compression" (NNC)
+
+## Thoughts
+Convert all letters/punctuation to symbol of type 0001, 0010.  concatenate in string.  Index all groupings of 0 (by size: 0, 00, 000), replacing each as they're indexed with another symbol (i.e., @). Index occurrences of @, removing them from the string as they're found.  Reduce the string to a series of 1s (11111111...). Store length of string of 1s and the decode índices as (string?).
+
 ## Notes
 I've imported a go-fraction package provided by Nethruster (i've copied their fraction library into this package directly).  It uses int64 internally, so it doesn't provide high-enough precision for out-of-the-box usage here.  It will need to be refactored to use the math.big int/rat types. A cursory examination of the go-fraction package code indicates this should be fairly straightforward. 
 
