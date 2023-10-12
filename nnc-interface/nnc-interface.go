@@ -17,6 +17,9 @@ func main() {
 	fmt.Println(textStr)
 
 	textFloat64, err := strconv.ParseFloat(textStr, 64)
+	if err != nil {
+		panic(err)
+	}
 	//strconv.Atoi(textStr)
 	//textFloat64 := float64(textInt)
 	textFrac, err := fraction.FromFloat64(textFloat64)
