@@ -223,3 +223,9 @@ Because NNC decomposes inputs into `0`-intervals between `1`-bits and discovers 
     ├── test_codec.py
     └── test_cli.py
 ```
+
+---
+
+## License
+
+Licensed under the [MIT License](LICENSE).
