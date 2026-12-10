@@ -172,6 +172,28 @@ All benchmarks below were measured on `darwin/amd64` (`go1.27.5`) using subproce
 
 ---
 
+## Best-Fit Real-World Workloads
+
+Because NNC decomposes inputs into `0`-intervals between `1`-bits and discovers repeated structures with Re-Pair grammar rules, its compression ratio and throughput depend heavily on bit density and structural repetition:
+
+### Where NNC Excels
+1. **Sparse bitmaps, flag arrays, and zero-heavy binary data (strongest fit):**
+   Every `1`-bit adds one entry to the interval stream (`len(intervals) == ones_count + 1`). When `1`-bits are sparse, the interval list is much smaller than the raw byte stream, making Stages 1–3 both fast and compact—ideal for sparse bitmap indexes, Bloom filter snapshots, occupancy grids, null-padded C structs, and zero-initialized memory/core dumps.
+2. **Long runs of `1`-bits or solid bit-planes:**
+   Consecutive `1`-bits emit consecutive `0`-intervals, which `FLAG_ZERO_RLE` collapses bijectively into a single symbol (`2*(run-2)+1`). This suits bilevel/1-bit images and masks (long white/black runs) as well as `0xFF`-erased flash/EEPROM images.
+3. **Unaligned / sub-byte bit-packed streams:**
+   Ignoring 8-bit byte boundaries avoids byte-phase shifts on repeating non-byte-aligned fields (such as 5-bit, 10-bit, or 12-bit packed sensor telemetry, hardware register traces, and logic-analyzer captures), allowing Re-Pair to capture repeating bit patterns directly.
+4. **Highly repetitive structured records and logs:**
+   Once the first chunk builds a Re-Pair dictionary, subsequent chunks reuse it in one pass via `FLAG_REUSE_DICT`, producing strong ratios on templated logs, telemetry batches, or repeated CSV/JSON/XML records (with higher initial dictionary-build CPU cost than LZ77).
+5. **Heterogeneous / mixed payloads:**
+   `2 KiB` transition-aware chunking (`nextAdaptiveChunkEnd`) and the entropy + bigram pre-check (`FLAG_RAW`) flush compressible headers/padding cleanly before passing encrypted or already-compressed tails through with `+5 B`/chunk framing—well suited to firmware images or archive blobs mixing code, zero-padding, and compressed assets.
+
+### Where NNC Trades Off Performance
+- **Dense, non-repetitive byte-aligned data** (diverse prose, compiled executables): Typical bytes average ~3–5 `1`-bits, expanding `B` bytes into `3B–5B` intervals before Stage 3 has to spend grammar merges reconstructing byte boundaries—slower to encode and less compact than `zstd` or `gzip`.
+- **Random, encrypted, or already-compressed media** (`.zip`, `.jpg`, `.mp4`): Triggering `FLAG_RAW` keeps speed on par with `gzip`/`zstd` without expanding the data, though no size reduction is possible.
+
+---
+
 ## Repository Layout
 
 ```text
