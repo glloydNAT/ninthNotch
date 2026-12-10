@@ -297,6 +297,9 @@ The table below maps each use case above to a representative public open-source 
 │   │   └── main.c              # C CLI entrypoint (compress, decompress, inspect, benchmark)
 │   └── tests/test_nnc.c        # C unit & integration tests
 ├── cmd/nnc/main.go             # Go CLI entrypoint (compress, decompress, inspect, benchmark)
+├── pkg/nnc/                    # Public importable Go library wrapper (`import "nnc/pkg/nnc"`)
+│   ├── nnc.go
+│   └── nnc_test.go
 ├── internal/nnc/
 │   ├── bitstream.go            # Stages 1 & 2, MSB/LSB lookup tables, zero-RLE, reconstruction
 │   ├── tokenizer.go            # Stage 3 flat-array Re-Pair/BPE, ApplyPairDictionary & expansion
