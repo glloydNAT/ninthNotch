@@ -1,8 +1,15 @@
 # OS / Editor
 .DS_Store
 
-# Project binary
+# Project binaries
 nnc-cli
+c/nnc-c
+c/nnc_test
+
+# C build artifacts
+*.o
+*.a
+*.dSYM/
 
 # Go compiled binaries & shared libraries
 *.exe

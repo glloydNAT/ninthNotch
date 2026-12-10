@@ -1,6 +1,6 @@
 # Ninth Notch Compression (NNC)
 
-**Ninth Notch Compression (NNC)** is an experimental bit-level lossless compressor implemented in both **Go** (primary native binary) and **Python** (prototyping reference), sharing a wire-compatible `NNC1` binary container format.
+**Ninth Notch Compression (NNC)** is an experimental bit-level lossless compressor implemented in **C11** (fastest native library & CLI), **Go** (native binary), and **Python** (prototyping reference), all sharing a wire-compatible `NNC1` binary container format.
 
 Unlike standard byte-oriented compressors, NNC decomposes an input bitstream into the count of `1`-bits and the exact sequence of `0`-bit intervals between them, discovers repeated interval patterns with iterative sequence pairing (Re-Pair / BPE), and serializes the resulting dictionary, `1`-count, and entropy-coded token stream into chunked `NNC1` blocks.
 
@@ -8,7 +8,18 @@ Unlike standard byte-oriented compressors, NNC decomposes an input bitstream int
 
 ## Building & Testing
 
-### Go (recommended for performance)
+### C (fastest native static library & CLI)
+Requires a C11 compiler (`cc` / `clang` / `gcc`) and `make` (zero external dependencies):
+
+```bash
+# Build static library (c/libnnc.a), CLI binary (c/nnc-c), and run C unit tests
+make -C c all test
+
+# Run C CLI directly
+./c/nnc-c --help
+```
+
+### Go
 Requires Go `1.22+` (uses only the Go standard library):
 
 ```bash
@@ -36,7 +47,7 @@ python3 -m nnc --help
 
 ## Usage
 
-Both `./nnc-cli` (Go) and `python3 -m nnc` (Python) expose the same four subcommands and produce identical, mutually decodable `.nnc` files.
+All three CLIs (`./c/nnc-c`, `./nnc-cli`, and `python3 -m nnc`) expose the same four subcommands and produce mutually decodable `.nnc` files.
 
 ### 1. Compress (`compress`)
 
@@ -116,7 +127,7 @@ NNC processes each chunk (`<= 32 KiB` by default) in four stages (with an early 
 
 ## Benchmarks vs. Standard Compression Programs
 
-All benchmarks below were measured on `darwin/amd64` (`go1.27.5`) using subprocess invocations of `./nnc-cli`, `gzip -9`, `bzip2 -9`, `xz`, `zstd`, and `lz4` on 128 KB (`131,072 B`) files, with every run verified lossless (`OK=yes`).
+All benchmarks below were measured on `darwin/amd64` (`clang` / `go1.27.5`) using subprocess invocations of `./c/nnc-c`, `./nnc-cli`, `gzip -9`, `bzip2 -9`, `xz`, `zstd`, and `lz4` on 128 KB (`131,072 B`) files (median wall time over 9 runs after 1 warmup), with every run verified lossless (`OK=yes`).
 
 ### Datasets (`131,072` bytes each)
 - **`sparse_128k`**: `(0x00 * 31 + 0x01) * 4096` (sparse `1`-bits).
@@ -131,9 +142,9 @@ All benchmarks below were measured on `darwin/amd64` (`go1.27.5`) using subproce
 
 | Program | `sparse_128k` | `sparse_zeros_128k` | `text_128k` | `mixed_128k` | `random_128k` |
 | :--- | ---: | ---: | ---: | ---: | ---: |
-| **`nnc-cli` (8K chunks)** | 229 B (`0.002`) | 229 B (`0.002`) | 1,500 B (`0.011`) | 49,665 B (`0.379`) | 131,190 B (`1.001`) |
-| **`nnc-cli` (32K chunks)** | **81 B (`0.001`)** | **81 B (`0.001`)** | **523 B (`0.004`)** | 49,537 B (`0.378`) | 131,110 B (`1.000`) |
-| **`nnc-cli` (32K, `--anchor ones`)** | 81 B (`0.001`) | 101 B (`0.001`) | 523 B (`0.004`) | 49,537 B (`0.378`) | 131,110 B (`1.000`) |
+| **`nnc-c` / `nnc-cli` (8K chunks)** | 229 B (`0.002`) | 229 B (`0.002`) | 1,500 B (`0.011`) | 49,665 B (`0.379`) | 131,190 B (`1.001`) |
+| **`nnc-c` / `nnc-cli` (32K chunks)** | **81 B (`0.001`)** | **81 B (`0.001`)** | **523 B (`0.004`)** | 49,537 B (`0.378`) | 131,110 B (`1.000`) |
+| **`nnc-c` (32K, `--anchor ones`)** | 81 B (`0.001`) | 101 B (`0.001`) | 523 B (`0.004`) | 49,537 B (`0.378`) | 131,110 B (`1.000`) |
 | **`gzip -9`** | 356 B (`0.003`) | 356 B (`0.003`) | 551 B (`0.004`) | 49,714 B (`0.379`) | 131,130 B (`1.000`) |
 | **`bzip2 -9`** | 49 B (`0.000`) | 48 B (`0.000`) | 278 B (`0.002`) | 49,992 B (`0.381`) | 132,050 B (`1.007`) |
 | **`xz`** | 164 B (`0.001`) | 164 B (`0.001`) | 240 B (`0.002`) | 50,012 B (`0.382`) | 131,148 B (`1.001`) |
@@ -146,16 +157,18 @@ All benchmarks below were measured on `darwin/amd64` (`go1.27.5`) using subproce
 
 | Program | `sparse_128k` (C / D) | `sparse_zeros_128k` (C / D) | `text_128k` (C / D) | `mixed_128k` (C / D) | `random_128k` (C / D) |
 | :--- | ---: | ---: | ---: | ---: | ---: |
-| **`nnc-cli` (8K)** | 9.1 / 8.2 | 9.3 / 8.2 | 46.4 / 16.1 | 25.6 / 12.1 | 9.8 / 8.3 |
-| **`nnc-cli` (32K)** | 9.0 / 8.4 | 9.0 / 8.2 | 52.3 / 15.1 | 30.8 / 12.2 | 8.9 / 8.3 |
-| **`nnc-cli` (32K, `--anchor ones`)** | 9.0 / 8.4 | 17.2 / 25.1 | 52.3 / 15.1 | 30.8 / 12.2 | 8.9 / 8.3 |
-| **`gzip -9`** | 5.7 / 5.5 | 5.5 / 5.1 | 5.6 / 5.4 | 6.6 / 5.5 | 8.4 / 5.4 |
-| **`bzip2 -9`** | 10.3 / 7.1 | 10.3 / 6.8 | 33.4 / 8.2 | 28.1 / 9.7 | 23.2 / 14.5 |
-| **`xz`** | 20.1 / 7.5 | 19.8 / 7.5 | 10.0 / 7.5 | 26.6 / 8.8 | 46.1 / 8.9 |
-| **`zstd`** | 7.6 / 7.8 | 7.5 / 7.6 | 7.8 / 7.6 | 7.7 / 7.2 | 8.6 / 7.8 |
-| **`lz4`** | 6.2 / 6.7 | 6.2 / 6.9 | 6.2 / 6.9 | 6.2 / 6.9 | 6.5 / 7.3 |
+| **`nnc-c` (8K, C)** | 6.5 / 6.0 | 6.4 / 5.6 | 36.8 / 9.5 | 21.0 / 8.0 | 7.0 / 6.2 |
+| **`nnc-c` (32K, C)** | 7.0 / 6.1 | 6.5 / 5.7 | 44.3 / 10.6 | 24.6 / 8.6 | 7.3 / 6.6 |
+| **`nnc-c` (32K, `--anchor ones`)** | 7.0 / 6.1 | 10.7 / 12.4 | 44.3 / 10.6 | 24.6 / 8.6 | 7.3 / 6.6 |
+| **`nnc-cli` (8K, Go)** | 9.6 / 8.5 | 9.6 / 8.8 | 46.0 / 15.7 | 25.5 / 12.2 | 10.1 / 9.1 |
+| **`nnc-cli` (32K, Go)** | 9.2 / 8.6 | 9.4 / 8.7 | 50.0 / 14.9 | 33.1 / 12.5 | 9.9 / 8.8 |
+| **`gzip -9`** | 6.1 / 5.4 | 6.0 / 5.8 | 5.6 / 5.4 | 7.9 / 6.8 | 9.0 / 5.6 |
+| **`bzip2 -9`** | 10.5 / 7.4 | 10.8 / 7.4 | 33.0 / 8.2 | 28.8 / 10.4 | 23.6 / 14.4 |
+| **`xz`** | 20.2 / 7.6 | 20.1 / 7.6 | 10.5 / 7.7 | 28.0 / 9.9 | 47.1 / 8.8 |
+| **`zstd`** | 7.9 / 7.7 | 8.1 / 7.4 | 7.8 / 8.0 | 8.1 / 7.6 | 8.3 / 8.0 |
+| **`lz4`** | 6.1 / 6.9 | 6.1 / 6.7 | 6.2 / 7.1 | 6.5 / 7.3 | 6.7 / 7.2 |
 
-*(Go microbenchmarks via `go test -bench=. -benchmem ./internal/nnc` measure `39.3 ms/op` / `8.3 MB/op` (`90 allocs`) for `BenchmarkText128K` and `20.3 ms/op` / `6.3 MB/op` (`94 allocs`) for `BenchmarkMixed128K`; 4 KB synthetic benchmarks under default `--anchor auto` run in `0.00–1.98 ms` tokenize and `0.00–0.18 ms` decompress.)*
+*(C 4 KB synthetic benchmarks via `./c/nnc-c benchmark` run in `0.00–1.60 ms` tokenize and `0.00–0.12 ms` decompress; Go microbenchmarks via `go test -bench=. -benchmem ./internal/nnc` measure `39.3 ms/op` / `8.3 MB/op` (`90 allocs`) for `BenchmarkText128K` and `20.3 ms/op` / `6.3 MB/op` (`94 allocs`) for `BenchmarkMixed128K`.)*
 
 ---
 
@@ -170,13 +183,13 @@ All benchmarks below were measured on `darwin/amd64` (`go1.27.5`) using subproce
 
 ### Key Implementation Trade-offs
 1. **Adaptive minority-bit anchoring symmetrizes `0`-sparse and `1`-sparse streams:**
-   On both `sparse_128k` (`1`-sparse) and `sparse_zeros_128k` (`0`-sparse), `--anchor auto` produces **`81 B`** (`0.001`)—beating `xz` (`164 B`), `gzip -9` (`356 B`), and `lz4` (`552 B`). Selecting `0`-anchor on `sparse_zeros_128k` cuts compression time **~1.9×** (`9.0 ms` vs `17.2 ms`), decompression time **~3.1×** (`8.2 ms` vs `25.1 ms`), and output size **20%** (`81 B` vs `101 B`) compared to forced `--anchor ones`, while running faster than `bzip2 -9` (`10.3 ms`) and `xz` (`19.8 ms`). Conversely, on general byte-aligned text/structs (`text_128k`, prose), each byte contains ~3–5 `1`-bits, expanding `B` bytes into `3B–5B` intervals before Stage 3 must spend dictionary entries reconstructing byte boundaries.
+   On both `sparse_128k` (`1`-sparse) and `sparse_zeros_128k` (`0`-sparse), `--anchor auto` produces **`81 B`** (`0.001`)—beating `xz` (`164 B`), `gzip -9` (`356 B`), and `lz4` (`552 B`). In C (`nnc-c`), `0`-anchor on `sparse_zeros_128k` runs in **`6.5 / 5.7 ms`** (faster than `zstd`, `bzip2 -9`, and `xz`, and ~31%–34% faster than Go's `9.4 / 8.7 ms`), while cutting size 20% (`81 B` vs `101 B`) and decompress time **~2.2×** (`5.7 ms` vs `12.4 ms`) relative to forced `--anchor ones`. Conversely, on general byte-aligned text/structs (`text_128k`, prose), each byte contains ~3–5 `1`-bits, expanding `B` bytes into `3B–5B` intervals before Stage 3 must spend dictionary entries reconstructing byte boundaries.
 2. **Explicit grammar tree vs. LZ77 pointers:**
-   LZ77 copies an entire repeated multi-byte phrase with a single `(offset, length)` token and zero dictionary header. NNC's Re-Pair builds a binary pair-tree dictionary (`(left, right)` entries) on the first chunk (`52.3 ms` across `text_128k` in Go) and replays it on subsequent chunks via `FLAG_REUSE_DICT` (`523 B` total on `text_128k`—smaller than `gzip -9`'s `551 B` and `lz4`'s `626 B`—with `15.1 ms` decompression).
+   LZ77 copies an entire repeated multi-byte phrase with a single `(offset, length)` token and zero dictionary header. NNC's Re-Pair builds a binary pair-tree dictionary (`(left, right)` entries) on the first chunk (`44.3 ms` in C / `50.0 ms` in Go across `text_128k`) and replays it on subsequent chunks via `FLAG_REUSE_DICT` (`523 B` total on `text_128k`—smaller than `gzip -9`'s `551 B` and `lz4`'s `626 B`—with `10.6 ms` decompression in C / `14.9 ms` in Go).
 3. **Transition-aware chunking helps heterogeneous data:**
-   On `mixed_128k`, `2 KiB` transition detection flushes compressible text/zeros cleanly before the 48 KB random tail enters `FLAG_RAW`, achieving `49,537 B` (`0.378`) in `30.8 ms` at `32K` max chunks (`25.6 ms` at `8K` chunks)—beating `gzip -9` (`49,714 B`), `lz4` (`49,734 B`), `bzip2 -9` (`49,992 B`), and `xz` (`50,012 B`). On `text_128k`, `32K` chunks + `FLAG_REUSE_DICT` beat `8K` chunks `2.9×` (`523 B` vs `1,500 B`).
+   On `mixed_128k`, `2 KiB` transition detection flushes compressible text/zeros cleanly before the 48 KB random tail enters `FLAG_RAW`, achieving `49,537 B` (`0.378`) in `24.6 / 8.6 ms` in C (`21.0 / 8.0 ms` at `8K` chunks)—beating `gzip -9` (`49,714 B`), `lz4` (`49,734 B`), `bzip2 -9` (`49,992 B`), and `xz` (`50,012 B`) in size, and outperforming `bzip2 -9` (`28.8 / 10.4 ms`) and `xz` (`28.0 / 9.9 ms`) in both compression and decompression time.
 4. **Fast incompressible detection:**
-   Because the entropy + bigram pre-check avoids building the interval doubly-linked list and pair heap on random chunks, `nnc-cli` processes `random_128k` in `8.9 ms` (`131,110 B`)—matching `gzip -9` (`8.4 ms` / `131,130 B`) and `zstd` (`8.6 ms` / `131,088 B`) and outperforming `bzip2 -9` (`23.2 ms` / `132,050 B`) and `xz` (`46.1 ms` / `131,148 B`).
+   Because the entropy + bigram pre-check avoids building the interval doubly-linked list and pair heap on random chunks, `nnc-c` processes `random_128k` in **`7.3 / 6.6 ms`** (`131,110 B`)—beating `gzip -9` (`9.0 ms` C), `zstd` (`8.3 / 8.0 ms`), `bzip2 -9` (`23.6 / 14.4 ms`), and `xz` (`47.1 / 8.8 ms`), and shaving ~2–3 ms of runtime startup relative to Go (`9.9 / 8.8 ms`).
 
 ---
 
@@ -208,6 +221,18 @@ Because NNC decomposes inputs into `0`-intervals between `1`-bits and discovers 
 .
 ├── go.mod                      # Go module definition (Go 1.22+)
 ├── docs/                       # Benchmark comparison charts (PNG)
+├── c/                          # Pure C11 library (libnnc.a) & native CLI (nnc-c)
+│   ├── Makefile
+│   ├── include/nnc.h           # Public C API header
+│   ├── src/
+│   │   ├── nnc_internal.h      # Shared workspace arenas & varint helpers
+│   │   ├── bitstream.c         # Stages 1 & 2, popcountll, zero-RLE, reconstruction
+│   │   ├── tokenizer.c         # Stage 3 reusable-arena Re-Pair, ApplyPairDictionary & expansion
+│   │   ├── entropy.c           # Canonical Huffman encoder & 11-bit LUT decoder
+│   │   ├── codec.c             # NNC1 format, pre-check, adaptive anchor, chunking & inspect
+│   │   ├── benchmark.c         # Synthetic workloads, parameter sweeps & formatting
+│   │   └── main.c              # C CLI entrypoint (compress, decompress, inspect, benchmark)
+│   └── tests/test_nnc.c        # C unit & integration tests
 ├── cmd/nnc/main.go             # Go CLI entrypoint (compress, decompress, inspect, benchmark)
 ├── internal/nnc/
 │   ├── bitstream.go            # Stages 1 & 2, MSB/LSB lookup tables, zero-RLE, reconstruction
