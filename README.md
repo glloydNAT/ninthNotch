@@ -235,6 +235,47 @@ Because NNC decomposes inputs into `0`-intervals between `1`-bits and discovers 
 - **Dense, non-repetitive byte-aligned data** (diverse prose, compiled executables): Typical bytes average ~3–5 `1`-bits, expanding `B` bytes into `3B–5B` intervals before Stage 3 has to spend grammar merges reconstructing byte boundaries—slower to encode and less compact than `zstd` or `gzip`.
 - **Random, encrypted, or already-compressed media** (`.zip`, `.jpg`, `.mp4`): Triggering `FLAG_RAW` keeps speed on par with `gzip`/`zstd` without expanding the data, though no size reduction is possible.
 
+### Real-World Use Cases
+- **Embedded & IoT Telemetry / Firmware Tooling:**
+  - *Sub-byte packed sensor frames:* Microcontrollers packing 5-, 7-, 10-, or 12-bit fields across byte boundaries where bit-level intervals capture repeating patterns without 8-bit framing losses.
+  - *Firmware images & OTA staging:* Bootloader/flash dumps combining sparse headers, repetitive code/data, erased `0xFF` or `0x00` padding, and compressed/encrypted regions (`--anchor auto` + `2 KiB` transition-aware `FLAG_RAW` chunking).
+  - *Microcontroller crash dumps & diagnostics:* Fixed-layout C register/state structs with large zeroed buffers compressed using the zero-dependency `c/libnnc.a` library.
+- **Storage Engines, Databases & Indexing:**
+  - *Sparse bitmap & tombstone persistence:* Archiving rare attribute bitmaps, deleted-row tombstones, or extent/block allocation bitmaps (`0`-heavy when empty, `1`-heavy when nearly full) in LSM or columnar storage engines.
+  - *Cold Bloom filter checkpoints:* Compressing low-density SSTable Bloom filters for snapshot backups, replica sync, or shipping compact allow/blocklists to edge nodes.
+  - *Mixed WAL & page archival:* Record buffers pairing templated headers and null-padded structs with opaque binary blobs.
+- **Robotics, Mapping & Simulation State:**
+  - *Occupancy grids & voxel costmaps:* Streaming or logging 2D/3D lidar occupancy masks with large contiguous free (`0x00`) or occupied (`0xFF`) regions over constrained wireless links.
+  - *Game & simulation replays:* Checkpointing destructible-terrain masks, fog-of-war bitplanes, entity-dirty bitsets, and fixed C struct snapshots across simulation ticks.
+- **Imaging & Hardware Verification:**
+  - *Bilevel (1-bit) graphics & masks:* Thermal/label printer bitmaps, scanned OCR line-art masks, e-ink framebuffers, and CAD/PCB layer masks where long `0`/`1` runs benefit from `FLAG_ZERO_RLE` and adaptive anchoring.
+  - *Logic-analyzer & FPGA trace captures:* Pin-level hardware traces and JTAG/SPI bitstreams with repeating idle gaps, clock edges, or unaligned serial frames.
+- **Cross-Language Zero-Dependency IPC & Archival:**
+  - *Polyglot C / Go / Python pipelines:* Projects sharing data across C extensions, Go services, and Python scripts without adding CGo bindings or external libraries (`libzstd`/`zlib`), backed by wire-compatible `NNC1` implementations (`c/libnnc.a`, Go stdlib, Python stdlib).
+  - *Binary IPC logs & telemetry batches:* Fixed-width C event dumps (`char[N]` zero-padded strings, alignment padding) or templated records reusing a single first-chunk dictionary via `FLAG_REUSE_DICT`.
+- **Compression Research & Education:**
+  - *Grammar inspection & teaching:* Using `inspect --dump-dict`, `--dump-chunks`, and `--dump-intervals` to analyze bit-level intervals, Re-Pair pair trees, Canonical Huffman coding, and `FLAG_RAW` cutoffs across matching C, Go, and Python implementations.
+
+### Potential Implementations & Future Research
+
+The table below maps each use case above to a representative public open-source project where NNC could be evaluated or integrated cleanly:
+
+| Domain | Use Case | Target Repository | Potential NNC Integration |
+| :--- | :--- | :--- | :--- |
+| **Embedded & IoT** | Sub-byte packed sensor frames | [`lobaro/util-lorawan-packets`](https://github.com/lobaro/util-lorawan-packets) (C) | Compress batched unaligned LoRaWAN sensor payloads at the bit level using zero-dependency `c/libnnc.a`. |
+| **Embedded & IoT** | Firmware images & OTA staging | [`apache/mynewt-mcumgr-cli`](https://github.com/apache/mynewt-mcumgr-cli) (Go) | Stage MCU DFU images mixing sparse metadata, `0xFF`/`0x00` regions, and compressed blobs across BLE/serial with Go (`internal/nnc`) ↔ C (`c/libnnc.a`) wire parity. |
+| **Embedded & IoT** | Microcontroller crash dumps | [`memfault/memfault-firmware-sdk`](https://github.com/memfault/memfault-firmware-sdk) (C) | Compress zero-heavy MCU core dumps (RAM regions, registers, FreeRTOS stacks) to flash with automatic `FLAG_RAW` fallback on random regions. |
+| **Storage & Indexing** | Sparse bitmap & tombstone persistence | [`pilosa/pilosa`](https://github.com/pilosa/pilosa) (Go) | Compact cold/archived `0`-sparse and inverted `1`-dense distributed bitmap partitions using pure-Go `internal/nnc` without CGo. |
+| **Storage & Indexing** | Cold Bloom filter checkpoints | [`bits-and-blooms/bloom`](https://github.com/bits-and-blooms/bloom) (Go) | Wrap `WriteTo`/`ReadFrom` binary Bloom filter snapshots in pure Go before disk persistence or cross-node transfer. |
+| **Storage & Indexing** | Mixed WAL & page archival | [`dgraph-io/badger`](https://github.com/dgraph-io/badger) (Go) | Archive cold WAL segments mixing repetitive keys/zeroed headers and compressed values using `2 KiB` transition-aware `FLAG_RAW` chunking without CGo. |
+| **Robotics & Simulation** | Occupancy grids & voxel costmaps | [`OctoMap/octomap`](https://github.com/OctoMap/octomap) (C++) | Compress serialized 3D occupancy sweeps/keyframes with large contiguous empty/solid regions via `c/libnnc.a` (`--anchor auto` + `FLAG_ZERO_RLE`). |
+| **Robotics & Simulation** | Game & simulation replays | [`OpenRA/OpenRA`](https://github.com/OpenRA/OpenRA) | Pack replay state masks (fog-of-war planes, dirty entity bitsets, repeated tick batches) via `FLAG_REUSE_DICT` after the baseline chunk. |
+| **Imaging & Hardware** | Bilevel (1-bit) graphics & masks | [`waveshareteam/e-Paper`](https://github.com/waveshareteam/e-Paper) (C / Python) | Compress 1-bit monochrome display masks/splash screens on host (`nnc`) and decode natively on MCUs via `c/libnnc.a` using `FLAG_ZERO_RLE` and `--anchor auto`. |
+| **Imaging & Hardware** | Logic-analyzer & FPGA traces | [`sigrokproject/libsigrok`](https://github.com/sigrokproject/libsigrok) (C) | Compact raw multi-channel digital captures dominated by idle runs and repeating SPI/UART/JTAG bit patterns. |
+| **Cross-Language IPC** | Polyglot C / Go / Python pipelines | [`edgexfoundry/edgex-go`](https://github.com/edgexfoundry/edgex-go) (Go + C/Python SDKs) | Pass wire-identical `NNC1` sparse/telemetry payloads across C device services, Go core routing, and Python app functions with zero external compression dependencies. |
+| **Cross-Language IPC** | Binary IPC logs & telemetry | [`cilium/ebpf`](https://github.com/cilium/ebpf) (C + Go) | Archive batched `BPF_MAP_TYPE_RINGBUF` C event structs (zero-padded `comm[16]` buffers, alignment padding) in Go while reusing chunk 0's grammar via `FLAG_REUSE_DICT`. |
+| **Research & Education** | Grammar inspection & teaching | [`ericsonweah/rawgo`](https://github.com/ericsonweah/rawgo) (Go) | Companion reference to SLP Re-Pair showing bit-interval decomposition, pair trees, and Canonical Huffman coding via `inspect --dump-dict` and `--dump-intervals`. |
+
 ---
 
 ## Repository Layout
