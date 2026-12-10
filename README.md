@@ -1,8 +1,8 @@
 # Ninth Notch Compression (NNC)
 
-**Ninth Notch Compression (NNC)** is an experimental bit-level lossless compressor implemented in **C11** (fastest native library & CLI), **Go** (native binary), and **Python** (prototyping reference), all sharing a wire-compatible `NNC1` binary container format.
+## About
 
-Unlike standard byte-oriented compressors, NNC decomposes an input bitstream into the count of `1`-bits and the exact sequence of `0`-bit intervals between them, discovers repeated interval patterns with iterative sequence pairing (Re-Pair / BPE), and serializes the resulting dictionary, `1`-count, and entropy-coded token stream into chunked `NNC1` blocks.
+**Ninth Notch Compression (NNC)** is an experimental, zero-dependency bit-level lossless compressor with wire-compatible implementations in **C11** (static library & native CLI), **Go** (native binary), and **Python** (prototyping reference). Rather than scanning byte-aligned LZ77 windows, NNC transforms arbitrary bitstreams into adaptive `0`/`1` minority-bit interval runs (with optional bijective zero-RLE), compresses recurring patterns via iterative Re-Pair pair-tree grammars (`FLAG_REUSE_DICT`), and encodes tokens with Canonical Huffman or fixed-width packing—alongside `2 KiB` transition-aware raw fallback (`FLAG_RAW`) and built-in structural inspection (`inspect --dump-dict`, `--dump-chunks`, `--dump-intervals`).
 
 ---
 
