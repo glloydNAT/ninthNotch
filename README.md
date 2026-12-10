@@ -146,16 +146,16 @@ All benchmarks below were measured on `darwin/amd64` (`go1.27.5`) using subproce
 
 | Program | `sparse_128k` (C / D) | `sparse_zeros_128k` (C / D) | `text_128k` (C / D) | `mixed_128k` (C / D) | `random_128k` (C / D) |
 | :--- | ---: | ---: | ---: | ---: | ---: |
-| **`nnc-cli` (8K)** | 9.7 / 8.1 | 9.9 / 8.2 | 51.5 / 18.4 | 28.7 / 12.6 | 8.9 / 8.0 |
-| **`nnc-cli` (32K)** | 10.9 / 9.4 | 9.2 / 7.8 | 65.8 / 22.3 | 33.2 / 13.4 | 8.7 / 8.0 |
-| **`nnc-cli` (32K, `--anchor ones`)** | 10.9 / 9.4 | 26.9 / 25.4 | 65.8 / 22.3 | 33.2 / 13.4 | 8.7 / 8.0 |
-| **`gzip -9`** | 7.6 / 7.3 | 5.9 / 5.3 | 5.8 / 5.2 | 6.5 / 5.2 | 8.1 / 5.1 |
-| **`bzip2 -9`** | 14.4 / 10.7 | 14.0 / 9.2 | 35.0 / 8.5 | 29.8 / 10.4 | 21.7 / 13.5 |
-| **`xz`** | 25.9 / 10.6 | 26.0 / 10.2 | 9.9 / 7.1 | 34.3 / 10.6 | 43.9 / 8.7 |
-| **`zstd`** | 11.1 / 10.8 | 7.4 / 7.2 | 10.7 / 10.0 | 7.5 / 7.3 | 7.7 / 8.1 |
-| **`lz4`** | 6.4 / 8.0 | 5.9 / 6.9 | 10.4 / 10.3 | 6.0 / 6.6 | 6.2 / 6.8 |
+| **`nnc-cli` (8K)** | 9.1 / 8.2 | 9.3 / 8.2 | 46.4 / 16.1 | 25.6 / 12.1 | 9.8 / 8.3 |
+| **`nnc-cli` (32K)** | 9.0 / 8.4 | 9.0 / 8.2 | 52.3 / 15.1 | 30.8 / 12.2 | 8.9 / 8.3 |
+| **`nnc-cli` (32K, `--anchor ones`)** | 9.0 / 8.4 | 17.2 / 25.1 | 52.3 / 15.1 | 30.8 / 12.2 | 8.9 / 8.3 |
+| **`gzip -9`** | 5.7 / 5.5 | 5.5 / 5.1 | 5.6 / 5.4 | 6.6 / 5.5 | 8.4 / 5.4 |
+| **`bzip2 -9`** | 10.3 / 7.1 | 10.3 / 6.8 | 33.4 / 8.2 | 28.1 / 9.7 | 23.2 / 14.5 |
+| **`xz`** | 20.1 / 7.5 | 19.8 / 7.5 | 10.0 / 7.5 | 26.6 / 8.8 | 46.1 / 8.9 |
+| **`zstd`** | 7.6 / 7.8 | 7.5 / 7.6 | 7.8 / 7.6 | 7.7 / 7.2 | 8.6 / 7.8 |
+| **`lz4`** | 6.2 / 6.7 | 6.2 / 6.9 | 6.2 / 6.9 | 6.2 / 6.9 | 6.5 / 7.3 |
 
-*(Go microbenchmarks via `go test -bench=. ./internal/nnc` measure `47.6 ms/op` for `BenchmarkText128K` and `25.3 ms/op` for `BenchmarkMixed128K`; 4 KB synthetic benchmarks under default `--anchor auto` run in `0.00–2.27 ms` tokenize and `0.00–0.23 ms` decompress.)*
+*(Go microbenchmarks via `go test -bench=. -benchmem ./internal/nnc` measure `39.3 ms/op` / `8.3 MB/op` (`90 allocs`) for `BenchmarkText128K` and `20.3 ms/op` / `6.3 MB/op` (`94 allocs`) for `BenchmarkMixed128K`; 4 KB synthetic benchmarks under default `--anchor auto` run in `0.00–1.98 ms` tokenize and `0.00–0.18 ms` decompress.)*
 
 ---
 
@@ -170,13 +170,13 @@ All benchmarks below were measured on `darwin/amd64` (`go1.27.5`) using subproce
 
 ### Key Implementation Trade-offs
 1. **Adaptive minority-bit anchoring symmetrizes `0`-sparse and `1`-sparse streams:**
-   On both `sparse_128k` (`1`-sparse) and `sparse_zeros_128k` (`0`-sparse), `--anchor auto` produces **`81 B`** (`0.001`)—beating `xz` (`164 B`), `gzip -9` (`356 B`), and `lz4` (`552 B`). Selecting `0`-anchor on `sparse_zeros_128k` cuts compression time **~2.9×** (`9.2 ms` vs `26.9 ms`), decompression time **~3.3×** (`7.8 ms` vs `25.4 ms`), and output size **20%** (`81 B` vs `101 B`) compared to forced `--anchor ones`. Conversely, on general byte-aligned text/structs (`text_128k`, prose), each byte contains ~3–5 `1`-bits, expanding `B` bytes into `3B–5B` intervals before Stage 3 must spend dictionary entries reconstructing byte boundaries.
+   On both `sparse_128k` (`1`-sparse) and `sparse_zeros_128k` (`0`-sparse), `--anchor auto` produces **`81 B`** (`0.001`)—beating `xz` (`164 B`), `gzip -9` (`356 B`), and `lz4` (`552 B`). Selecting `0`-anchor on `sparse_zeros_128k` cuts compression time **~1.9×** (`9.0 ms` vs `17.2 ms`), decompression time **~3.1×** (`8.2 ms` vs `25.1 ms`), and output size **20%** (`81 B` vs `101 B`) compared to forced `--anchor ones`, while running faster than `bzip2 -9` (`10.3 ms`) and `xz` (`19.8 ms`). Conversely, on general byte-aligned text/structs (`text_128k`, prose), each byte contains ~3–5 `1`-bits, expanding `B` bytes into `3B–5B` intervals before Stage 3 must spend dictionary entries reconstructing byte boundaries.
 2. **Explicit grammar tree vs. LZ77 pointers:**
-   LZ77 copies an entire repeated multi-byte phrase with a single `(offset, length)` token and zero dictionary header. NNC's Re-Pair builds a binary pair-tree dictionary (`(left, right)` entries) on the first chunk (`65.8 ms` across `text_128k` in Go) and replays it on subsequent chunks via `FLAG_REUSE_DICT` (`523 B` total on `text_128k`—smaller than `gzip -9`'s `551 B` and `lz4`'s `626 B`—with `22.3 ms` decompression).
+   LZ77 copies an entire repeated multi-byte phrase with a single `(offset, length)` token and zero dictionary header. NNC's Re-Pair builds a binary pair-tree dictionary (`(left, right)` entries) on the first chunk (`52.3 ms` across `text_128k` in Go) and replays it on subsequent chunks via `FLAG_REUSE_DICT` (`523 B` total on `text_128k`—smaller than `gzip -9`'s `551 B` and `lz4`'s `626 B`—with `15.1 ms` decompression).
 3. **Transition-aware chunking helps heterogeneous data:**
-   On `mixed_128k`, `2 KiB` transition detection flushes compressible text/zeros cleanly before the 48 KB random tail enters `FLAG_RAW`, achieving `49,537 B` (`0.378`) in `33.2 ms` at `32K` max chunks—beating `gzip -9` (`49,714 B`), `lz4` (`49,734 B`), `bzip2 -9` (`49,992 B`), and `xz` (`50,012 B`). On `text_128k`, `32K` chunks + `FLAG_REUSE_DICT` beat `8K` chunks `2.9×` (`523 B` vs `1,500 B`).
+   On `mixed_128k`, `2 KiB` transition detection flushes compressible text/zeros cleanly before the 48 KB random tail enters `FLAG_RAW`, achieving `49,537 B` (`0.378`) in `30.8 ms` at `32K` max chunks (`25.6 ms` at `8K` chunks)—beating `gzip -9` (`49,714 B`), `lz4` (`49,734 B`), `bzip2 -9` (`49,992 B`), and `xz` (`50,012 B`). On `text_128k`, `32K` chunks + `FLAG_REUSE_DICT` beat `8K` chunks `2.9×` (`523 B` vs `1,500 B`).
 4. **Fast incompressible detection:**
-   Because the entropy + bigram pre-check avoids building the interval doubly-linked list and pair heap on random chunks, `nnc-cli` processes `random_128k` in `8.7 ms` (`131,110 B`)—matching `gzip -9` (`8.1 ms` / `131,130 B`) and `zstd` (`7.7 ms` / `131,088 B`) and outperforming `bzip2 -9` (`21.7 ms` / `132,050 B`) and `xz` (`43.9 ms` / `131,148 B`).
+   Because the entropy + bigram pre-check avoids building the interval doubly-linked list and pair heap on random chunks, `nnc-cli` processes `random_128k` in `8.9 ms` (`131,110 B`)—matching `gzip -9` (`8.4 ms` / `131,130 B`) and `zstd` (`8.6 ms` / `131,088 B`) and outperforming `bzip2 -9` (`23.2 ms` / `132,050 B`) and `xz` (`46.1 ms` / `131,148 B`).
 
 ---
 

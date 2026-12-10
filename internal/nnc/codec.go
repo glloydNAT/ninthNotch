@@ -152,19 +152,6 @@ func buildChunkDictState(zeroRLE bool, zeroAnchor bool, tok TokenizationResult) 
 	}
 }
 
-func invertBytes(data []byte) []byte {
-	out := make([]byte, len(data))
-	i := 0
-	for ; i+8 <= len(data); i += 8 {
-		v := binary.LittleEndian.Uint64(data[i:]) ^ 0xFFFFFFFFFFFFFFFF
-		binary.LittleEndian.PutUint64(out[i:], v)
-	}
-	for ; i < len(data); i++ {
-		out[i] = data[i] ^ 0xFF
-	}
-	return out
-}
-
 func invertBytesInPlace(data []byte) {
 	i := 0
 	for ; i+8 <= len(data); i += 8 {
@@ -427,6 +414,33 @@ func chooseAnchor(onesCount int, totalBits int, mode AnchorMode, prevDict *chunk
 	return onesCount*10 > totalBits*6
 }
 
+type compressWorkspace struct {
+	tok       tokenizerWorkspace
+	intervals []int
+	rleSeq    []int
+	invertBuf []byte
+}
+
+func (ws *compressWorkspace) invertBytes(data []byte) []byte {
+	n := len(data)
+	var out []byte
+	if cap(ws.invertBuf) >= n {
+		out = ws.invertBuf[:n]
+	} else {
+		out = make([]byte, n)
+		ws.invertBuf = out
+	}
+	i := 0
+	for ; i+8 <= n; i += 8 {
+		v := binary.LittleEndian.Uint64(data[i:]) ^ 0xFFFFFFFFFFFFFFFF
+		binary.LittleEndian.PutUint64(out[i:], v)
+	}
+	for ; i < n; i++ {
+		out[i] = data[i] ^ 0xFF
+	}
+	return out
+}
+
 func tryReusePrevDict(
 	order BitOrder,
 	onesCount int,
@@ -435,12 +449,17 @@ func tryReusePrevDict(
 	zeroAnchor bool,
 	prevDict *chunkDictState,
 	useHuffman *bool,
+	ws *compressWorkspace,
 ) ([]byte, int, int, string, bool, error) {
 	if prevDict == nil || useRLE != prevDict.zeroRLE || zeroAnchor != prevDict.zeroAnchor {
 		return nil, 0, 0, "", false, nil
 	}
 
-	tokens, ok := ApplyPairDictionary(seq, prevDict.baseIntervals, prevDict.pairDictionary)
+	var tokWS *tokenizerWorkspace
+	if ws != nil {
+		tokWS = &ws.tok
+	}
+	tokens, ok := applyPairDictionaryWithWorkspace(seq, prevDict.baseIntervals, prevDict.pairDictionary, tokWS)
 	if !ok {
 		return nil, 0, 0, "", false, nil
 	}
@@ -464,6 +483,7 @@ func compressBlockWithOptionalDict(
 	data []byte,
 	opts CompressOptions,
 	prevDict *chunkDictState,
+	ws *compressWorkspace,
 ) ([]byte, CompressionMetrics, *chunkDictState, error) {
 	inputLen := len(data)
 	if !opts.DisableRawFallback && isLikelyIncompressible(data) {
@@ -471,6 +491,10 @@ func compressBlockWithOptionalDict(
 		onesCount := CountOnes(data)
 		t1 := time.Now()
 		return makeRawFallback(data, opts.BitOrder, onesCount, onesCount+1, t1.Sub(t0).Seconds(), 0, prevDict)
+	}
+
+	if ws == nil {
+		ws = &compressWorkspace{}
 	}
 
 	t0 := time.Now()
@@ -482,17 +506,19 @@ func compressBlockWithOptionalDict(
 		origOnes = CountOnes(data)
 		zeroAnchor = chooseAnchor(origOnes, inputLen*8, opts.Anchor, prevDict)
 		working := data
+		expectedOnes := origOnes
 		if zeroAnchor {
-			working = invertBytes(data)
+			working = ws.invertBytes(data)
+			expectedOnes = inputLen*8 - origOnes
 		}
-		anchorOnes, rawIntervals, err = ExtractOnesAndIntervals(working, opts.BitOrder)
+		anchorOnes, rawIntervals, err = extractOnesAndIntervalsWithBuf(working, opts.BitOrder, expectedOnes+1, ws.intervals)
 	} else {
 		zeroAnchor = opts.Anchor == AnchorZeros
 		working := data
 		if zeroAnchor {
-			working = invertBytes(data)
+			working = ws.invertBytes(data)
 		}
-		anchorOnes, rawIntervals, err = ExtractOnesAndIntervals(working, opts.BitOrder)
+		anchorOnes, rawIntervals, err = extractOnesAndIntervalsWithBuf(working, opts.BitOrder, len(data)*2+1, ws.intervals)
 		if zeroAnchor {
 			origOnes = inputLen*8 - anchorOnes
 		} else {
@@ -502,6 +528,7 @@ func compressBlockWithOptionalDict(
 	if err != nil {
 		return nil, CompressionMetrics{}, prevDict, err
 	}
+	ws.intervals = rawIntervals
 	t1 := time.Now()
 	anchorTag := "ones"
 	if zeroAnchor {
@@ -518,10 +545,11 @@ func compressBlockWithOptionalDict(
 	tt0 := time.Now()
 	seq := rawIntervals
 	if useRLE {
-		seq, err = EncodeZeroRLE(rawIntervals)
+		seq, err = encodeZeroRLEWithBuf(rawIntervals, ws.rleSeq)
 		if err != nil {
 			return nil, CompressionMetrics{}, prevDict, err
 		}
+		ws.rleSeq = seq
 	}
 
 	var reusePayload []byte
@@ -538,6 +566,7 @@ func compressBlockWithOptionalDict(
 			zeroAnchor,
 			prevDict,
 			opts.UseHuffman,
+			ws,
 		)
 		if err != nil {
 			return nil, CompressionMetrics{}, prevDict, err
@@ -575,7 +604,7 @@ func compressBlockWithOptionalDict(
 		}
 	}
 
-	tok, err := TokenizeIntervals(seq, opts.MinPairCount, opts.MaxMerges)
+	tok, err := tokenizeIntervalsWithWorkspace(seq, opts.MinPairCount, opts.MaxMerges, &ws.tok)
 	if err != nil {
 		return nil, CompressionMetrics{}, prevDict, err
 	}
@@ -853,14 +882,15 @@ func CompressBytesWithStats(data []byte, opts CompressOptions) ([]byte, Compress
 		opts.MinPairCount = 3
 	}
 
+	var ws compressWorkspace
 	if opts.ChunkSize <= 0 {
-		payload, m, _, err := compressBlockWithOptionalDict(data, opts, nil)
+		payload, m, _, err := compressBlockWithOptionalDict(data, opts, nil, &ws)
 		return payload, m, err
 	}
 
 	firstEnd := nextAdaptiveChunkEnd(data, 0, opts.ChunkSize, opts.DisableRawFallback, opts.Anchor)
 	if firstEnd == len(data) {
-		payload, m, _, err := compressBlockWithOptionalDict(data, opts, nil)
+		payload, m, _, err := compressBlockWithOptionalDict(data, opts, nil, &ws)
 		return payload, m, err
 	}
 
@@ -878,7 +908,7 @@ func CompressBytesWithStats(data []byte, opts CompressOptions) ([]byte, Compress
 	var chunkMetrics []CompressionMetrics
 	for offset := 0; offset < len(data); {
 		end := nextAdaptiveChunkEnd(data, offset, opts.ChunkSize, opts.DisableRawFallback, opts.Anchor)
-		chunkPayload, cm, nextDict, err := compressBlockWithOptionalDict(data[offset:end], opts, prevDict)
+		chunkPayload, cm, nextDict, err := compressBlockWithOptionalDict(data[offset:end], opts, prevDict, &ws)
 		if err != nil {
 			return nil, CompressionMetrics{}, err
 		}
@@ -1006,12 +1036,13 @@ func CompressFile(inputPath string, outputPath string, opts CompressOptions) (Co
 		opts.MinPairCount = 3
 	}
 
+	var ws compressWorkspace
 	if opts.ChunkSize <= 0 {
 		data, err := os.ReadFile(inputPath)
 		if err != nil {
 			return CompressionMetrics{}, err
 		}
-		payload, metrics, _, err := compressBlockWithOptionalDict(data, opts, nil)
+		payload, metrics, _, err := compressBlockWithOptionalDict(data, opts, nil, &ws)
 		if err != nil {
 			return CompressionMetrics{}, err
 		}
@@ -1040,7 +1071,7 @@ func CompressFile(inputPath string, outputPath string, opts CompressOptions) (Co
 	}
 
 	if len(secondChunk) == 0 {
-		payload, metrics, _, err := compressBlockWithOptionalDict(firstChunk, opts, nil)
+		payload, metrics, _, err := compressBlockWithOptionalDict(firstChunk, opts, nil, &ws)
 		if err != nil {
 			return CompressionMetrics{}, err
 		}
@@ -1083,7 +1114,7 @@ func CompressFile(inputPath string, outputPath string, opts CompressOptions) (Co
 
 	for len(pending) > 0 {
 		totalInput += len(pending)
-		chunkPayload, cm, nextDict, err := compressBlockWithOptionalDict(pending, opts, prevDict)
+		chunkPayload, cm, nextDict, err := compressBlockWithOptionalDict(pending, opts, prevDict, &ws)
 		if err != nil {
 			return CompressionMetrics{}, err
 		}

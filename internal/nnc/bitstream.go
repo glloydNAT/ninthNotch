@@ -89,6 +89,10 @@ func CountOnes(data []byte) int {
 // ExtractOnesAndIntervals executes Stage 1 and Stage 2 on raw bytes.
 // It returns onesCount and an intervals slice of length onesCount + 1.
 func ExtractOnesAndIntervals(data []byte, order BitOrder) (int, []int, error) {
+	return extractOnesAndIntervalsWithBuf(data, order, len(data)*2+1, nil)
+}
+
+func extractOnesAndIntervalsWithBuf(data []byte, order BitOrder, capHint int, scratch []int) (int, []int, error) {
 	validOrder, err := ValidateBitOrder(order)
 	if err != nil {
 		return 0, nil, err
@@ -99,7 +103,15 @@ func ExtractOnesAndIntervals(data []byte, order BitOrder) (int, []int, error) {
 	}
 
 	onesCount := 0
-	intervals := make([]int, 0, len(data)*2+1)
+	var intervals []int
+	if cap(scratch) >= capHint {
+		intervals = scratch[:0]
+	} else {
+		if capHint < len(data)*2+1 {
+			capHint = len(data)*2 + 1
+		}
+		intervals = make([]int, 0, capHint)
+	}
 	zeroRun := 0
 
 	for _, b := range data {
@@ -191,7 +203,16 @@ func ReconstructBytes(onesCount int, intervals []int, order BitOrder) ([]byte, e
 
 // EncodeZeroRLE collapses runs of consecutive 0-intervals into bijective non-negative codes.
 func EncodeZeroRLE(intervals []int) ([]int, error) {
-	out := make([]int, 0, len(intervals))
+	return encodeZeroRLEWithBuf(intervals, nil)
+}
+
+func encodeZeroRLEWithBuf(intervals []int, scratch []int) ([]int, error) {
+	var out []int
+	if cap(scratch) >= len(intervals) {
+		out = scratch[:0]
+	} else {
+		out = make([]int, 0, len(intervals))
+	}
 	zeroRun := 0
 	for _, val := range intervals {
 		if val < 0 {

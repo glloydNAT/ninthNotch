@@ -1,7 +1,6 @@
 package nnc
 
 import (
-	"container/heap"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -13,28 +12,21 @@ const (
 	huffModeSingle = 0x00
 	huffModeDense  = 0x01
 	huffModeSparse = 0x02
+	huffFastBits   = 11
 )
 
 type huffTreeNode struct {
 	freq  int
 	uid   int
-	sym   int
-	left  *huffTreeNode
-	right *huffTreeNode
+	sym   int32
+	left  int32
+	right int32
 }
 
-type huffMinHeap []*huffTreeNode
-
-func (h huffMinHeap) Len() int { return len(h) }
-func (h huffMinHeap) Less(i, j int) bool {
-	if h[i].freq != h[j].freq {
-		return h[i].freq < h[j].freq
-	}
-	return h[i].uid < h[j].uid
+type huffCode struct {
+	code  uint64
+	width int
 }
-func (h huffMinHeap) Swap(i, j int) { h[i], h[j] = h[j], h[i] }
-func (h *huffMinHeap) Push(x any)   { *h = append(*h, x.(*huffTreeNode)) }
-func (h *huffMinHeap) Pop() any     { old := *h; n := len(old); item := old[n-1]; *h = old[:n-1]; return item }
 
 type bitWriter struct {
 	out  []byte
@@ -64,68 +56,119 @@ func (w *bitWriter) finish() []byte {
 	return w.out
 }
 
-func computeHuffmanLengths(counts map[int]int) map[int]int {
-	syms := make([]int, 0, len(counts))
-	for sym := range counts {
-		syms = append(syms, sym)
-	}
-	slices.Sort(syms)
-
-	h := make(huffMinHeap, 0, len(syms))
+func computeHuffmanLengths(counts []int, activeCount int) []int {
+	nodes := make([]huffTreeNode, 0, activeCount*2)
+	heapIdx := make([]int32, 0, activeCount)
 	uid := 0
-	for _, sym := range syms {
-		h = append(h, &huffTreeNode{freq: counts[sym], uid: uid, sym: sym})
-		uid++
+	for sym, cnt := range counts {
+		if cnt > 0 {
+			nid := int32(len(nodes))
+			nodes = append(nodes, huffTreeNode{freq: cnt, uid: uid, sym: int32(sym), left: -1, right: -1})
+			heapIdx = append(heapIdx, nid)
+			uid++
+		}
 	}
-	heap.Init(&h)
 
-	for h.Len() > 1 {
-		n1 := heap.Pop(&h).(*huffTreeNode)
-		n2 := heap.Pop(&h).(*huffTreeNode)
-		heap.Push(&h, &huffTreeNode{
-			freq:  n1.freq + n2.freq,
+	less := func(a, b int) bool {
+		na := nodes[heapIdx[a]]
+		nb := nodes[heapIdx[b]]
+		if na.freq != nb.freq {
+			return na.freq < nb.freq
+		}
+		return na.uid < nb.uid
+	}
+	siftDown := func(i, n int) {
+		for {
+			left := (i << 1) + 1
+			if left >= n {
+				break
+			}
+			best := left
+			if right := left + 1; right < n && less(right, left) {
+				best = right
+			}
+			if !less(best, i) {
+				break
+			}
+			heapIdx[i], heapIdx[best] = heapIdx[best], heapIdx[i]
+			i = best
+		}
+	}
+	siftUp := func(i int) {
+		for i > 0 {
+			parent := (i - 1) >> 1
+			if !less(i, parent) {
+				break
+			}
+			heapIdx[i], heapIdx[parent] = heapIdx[parent], heapIdx[i]
+			i = parent
+		}
+	}
+	pop := func() int32 {
+		n := len(heapIdx) - 1
+		top := heapIdx[0]
+		if n > 0 {
+			heapIdx[0] = heapIdx[n]
+		}
+		heapIdx = heapIdx[:n]
+		if n > 1 {
+			siftDown(0, n)
+		}
+		return top
+	}
+
+	for i := len(heapIdx)/2 - 1; i >= 0; i-- {
+		siftDown(i, len(heapIdx))
+	}
+
+	for len(heapIdx) > 1 {
+		n1 := pop()
+		n2 := pop()
+		parentID := int32(len(nodes))
+		nodes = append(nodes, huffTreeNode{
+			freq:  nodes[n1].freq + nodes[n2].freq,
 			uid:   uid,
+			sym:   -1,
 			left:  n1,
 			right: n2,
 		})
 		uid++
+		heapIdx = append(heapIdx, parentID)
+		siftUp(len(heapIdx) - 1)
 	}
 
-	root := heap.Pop(&h).(*huffTreeNode)
+	root := pop()
 	type stackItem struct {
-		node  *huffTreeNode
-		depth int
+		nodeID int32
+		depth  int
 	}
-	lengths := make(map[int]int, len(syms))
-	stack := []stackItem{{node: root, depth: 0}}
+	lengths := make([]int, len(counts))
+	stack := make([]stackItem, 1, 64)
+	stack[0] = stackItem{nodeID: root, depth: 0}
 	for len(stack) > 0 {
 		cur := stack[len(stack)-1]
 		stack = stack[:len(stack)-1]
-		if cur.node.left == nil && cur.node.right == nil {
-			lengths[cur.node.sym] = cur.depth
+		nd := nodes[cur.nodeID]
+		if nd.left == -1 && nd.right == -1 {
+			lengths[nd.sym] = cur.depth
 		} else {
-			if cur.node.right != nil {
-				stack = append(stack, stackItem{node: cur.node.right, depth: cur.depth + 1})
+			if nd.right != -1 {
+				stack = append(stack, stackItem{nodeID: nd.right, depth: cur.depth + 1})
 			}
-			if cur.node.left != nil {
-				stack = append(stack, stackItem{node: cur.node.left, depth: cur.depth + 1})
+			if nd.left != -1 {
+				stack = append(stack, stackItem{nodeID: nd.left, depth: cur.depth + 1})
 			}
 		}
 	}
 	return lengths
 }
 
-type huffCode struct {
-	code  uint64
-	width int
-}
-
-func buildCanonicalCodes(lengths map[int]int) map[int]huffCode {
+func buildCanonicalCodes(lengths []int, activeCount int) []huffCode {
 	type symLen struct {
 		sym int
 		len int
 	}
-	ordered := make([]symLen, 0, len(lengths))
+	ordered := make([]symLen, 0, activeCount)
 	for sym, l := range lengths {
 		if l > 0 {
 			ordered = append(ordered, symLen{sym: sym, len: l})
@@ -138,7 +181,7 @@ func buildCanonicalCodes(lengths map[int]int) map[int]huffCode {
 		return a.sym - b.sym
 	})
 
-	codes := make(map[int]huffCode, len(ordered))
+	codes := make([]huffCode, len(lengths))
 	var code uint64
 	prevLen := 0
 	for _, item := range ordered {
@@ -159,22 +202,27 @@ func EncodeHuffman(tokens []int, vocabSize int) ([]byte, error) {
 		return nil, fmt.Errorf("vocab_size must be >= 1, got %d", vocabSize)
 	}
 
-	counts := make(map[int]int)
+	counts := make([]int, vocabSize)
+	activeCount := 0
+	onlySym := 0
 	for _, sym := range tokens {
+		if sym < 0 || sym >= vocabSize {
+			return nil, fmt.Errorf("token symbol %d out of vocab_size %d", sym, vocabSize)
+		}
+		if counts[sym] == 0 {
+			activeCount++
+			onlySym = sym
+		}
 		counts[sym]++
 	}
-	if len(counts) == 1 {
-		var onlySym int
-		for k := range counts {
-			onlySym = k
-		}
+	if activeCount == 1 {
 		out := []byte{huffModeSingle}
 		out = binary.AppendUvarint(out, uint64(onlySym))
 		return out, nil
 	}
 
-	lengths := computeHuffmanLengths(counts)
-	codes := buildCanonicalCodes(lengths)
+	lengths := computeHuffmanLengths(counts, activeCount)
+	codes := buildCanonicalCodes(lengths, activeCount)
 	maxLen := 0
 	for _, l := range lengths {
 		if l > maxLen {
@@ -193,40 +241,39 @@ func EncodeHuffman(tokens []int, vocabSize int) ([]byte, error) {
 	if vocabSize > 1 {
 		symBits = bits.Len(uint(vocabSize - 1))
 	}
-	activeCount := len(lengths)
 
 	denseBits := vocabSize * lenBits
 	sparseBits := 8 + activeCount*(symBits+lenBits)
 
-	var out []byte
-	var tableWriter bitWriter
+	tableBytesEst := (denseBits + 7) / 8
+	if sparseBits < denseBits {
+		tableBytesEst = 4 + (activeCount*(symBits+lenBits)+7)/8
+	}
+	out := make([]byte, 0, 4+tableBytesEst+len(tokens))
+	var bw bitWriter
+	bw.out = out
 	if denseBits <= sparseBits {
-		out = append(out, huffModeDense, byte(maxLen))
+		bw.out = append(bw.out, huffModeDense, byte(maxLen))
 		for sym := 0; sym < vocabSize; sym++ {
-			tableWriter.write(uint64(lengths[sym]), lenBits)
+			bw.write(uint64(lengths[sym]), lenBits)
 		}
 	} else {
-		out = append(out, huffModeSparse, byte(maxLen))
-		out = binary.AppendUvarint(out, uint64(activeCount))
-		activeSyms := make([]int, 0, activeCount)
-		for sym := range lengths {
-			activeSyms = append(activeSyms, sym)
-		}
-		slices.Sort(activeSyms)
-		for _, sym := range activeSyms {
-			tableWriter.write(uint64(sym), symBits)
-			tableWriter.write(uint64(lengths[sym]), lenBits)
+		bw.out = append(bw.out, huffModeSparse, byte(maxLen))
+		bw.out = binary.AppendUvarint(bw.out, uint64(activeCount))
+		for sym, l := range lengths {
+			if l > 0 {
+				bw.write(uint64(sym), symBits)
+				bw.write(uint64(l), lenBits)
+			}
 		}
 	}
-	out = append(out, tableWriter.finish()...)
+	bw.finish()
 
-	var streamWriter bitWriter
 	for _, sym := range tokens {
 		c := codes[sym]
-		streamWriter.write(c.code, c.width)
+		bw.write(c.code, c.width)
 	}
-	out = append(out, streamWriter.finish()...)
-	return out, nil
+	return bw.finish(), nil
 }
 
 // DecodeHuffman decodes tokenCount Canonical Huffman symbols from buf starting at offset.
@@ -278,7 +325,8 @@ func DecodeHuffman(buf []byte, offset int, tokenCount int, vocabSize int) ([]int
 	if vocabSize > 1 {
 		symBits = bits.Len(uint(vocabSize - 1))
 	}
-	lengths := make(map[int]int)
+	lengths := make([]int, vocabSize)
+	activeSeen := 0
 
 	if mode == huffModeDense {
 		tableBytes := (vocabSize*lenBits + 7) / 8
@@ -303,6 +351,7 @@ func DecodeHuffman(buf []byte, offset int, tokenCount int, vocabSize int) ([]int
 			}
 			if bitLen > 0 {
 				lengths[sym] = bitLen
+				activeSeen++
 			}
 		}
 		offset += tableBytes
@@ -341,39 +390,40 @@ func DecodeHuffman(buf []byte, offset int, tokenCount int, vocabSize int) ([]int
 			if sym >= vocabSize {
 				return nil, 0, fmt.Errorf("invalid huffman symbol %d", sym)
 			}
-			if _, exists := lengths[sym]; exists {
+			if lengths[sym] != 0 {
 				return nil, 0, fmt.Errorf("duplicate huffman symbol %d", sym)
 			}
 			if bitLen == 0 || bitLen > maxLen {
 				return nil, 0, fmt.Errorf("invalid huffman length %d for symbol %d", bitLen, sym)
 			}
 			lengths[sym] = bitLen
+			activeSeen++
 		}
 		offset += tableBytes
 	}
 
-	if len(lengths) < 2 {
+	if activeSeen < 2 {
 		return nil, 0, errors.New("huffman table must contain at least 2 active symbols")
 	}
 
 	var kraftSum uint64
-	for _, bitLen := range lengths {
-		kraftSum += uint64(1) << (maxLen - bitLen)
-	}
-	if kraftSum != (uint64(1) << maxLen) {
-		return nil, 0, errors.New("invalid huffman code lengths (kraft sum mismatch)")
-	}
-
 	countsByLen := make([]int, maxLen+1)
 	type symLen struct {
 		sym int
 		len int
 	}
-	ordered := make([]symLen, 0, len(lengths))
+	ordered := make([]symLen, 0, activeSeen)
 	for sym, bitLen := range lengths {
-		countsByLen[bitLen]++
-		ordered = append(ordered, symLen{sym: sym, len: bitLen})
+		if bitLen > 0 {
+			kraftSum += uint64(1) << (maxLen - bitLen)
+			countsByLen[bitLen]++
+			ordered = append(ordered, symLen{sym: sym, len: bitLen})
+		}
 	}
+	if kraftSum != (uint64(1) << maxLen) {
+		return nil, 0, errors.New("invalid huffman code lengths (kraft sum mismatch)")
+	}
+
 	slices.SortFunc(ordered, func(a, b symLen) int {
 		if a.len != b.len {
 			return a.len - b.len
@@ -381,17 +431,56 @@ func DecodeHuffman(buf []byte, offset int, tokenCount int, vocabSize int) ([]int
 		return a.sym - b.sym
 	})
 	sortedSyms := make([]int, len(ordered))
+	var lut [1 << huffFastBits]uint32
+	var canCode uint64
+	prevLen := 0
 	for i, item := range ordered {
 		sortedSyms[i] = item.sym
+		canCode <<= (item.len - prevLen)
+		if item.len <= huffFastBits {
+			shift := huffFastBits - item.len
+			base := canCode << shift
+			fillCnt := uint64(1) << shift
+			entry := (uint32(item.sym) << 8) | uint32(item.len)
+			for j := uint64(0); j < fillCnt; j++ {
+				lut[base+j] = entry
+			}
+		}
+		canCode++
+		prevLen = item.len
 	}
 
-	tokens := make([]int, 0, tokenCount)
+	tokens := make([]int, tokenCount)
 	bytePos := offset
 	bufLen := len(buf)
-	var curByte byte
+	var acc uint64
 	bitsLeft := 0
+	const fastMask = uint64((1 << huffFastBits) - 1)
 
 	for t := 0; t < tokenCount; t++ {
+		for bitsLeft < huffFastBits && bytePos < bufLen {
+			acc = (acc << 8) | uint64(buf[bytePos])
+			bytePos++
+			bitsLeft += 8
+		}
+		if bitsLeft == 0 {
+			return nil, 0, errors.New("truncated huffman bitstream")
+		}
+		var idx uint64
+		if bitsLeft >= huffFastBits {
+			idx = (acc >> (bitsLeft - huffFastBits)) & fastMask
+		} else {
+			idx = (acc << (huffFastBits - bitsLeft)) & fastMask
+		}
+		entry := lut[idx]
+		entryLen := int(entry & 0xFF)
+		if entryLen > 0 && entryLen <= bitsLeft {
+			tokens[t] = int(entry >> 8)
+			bitsLeft -= entryLen
+			acc &= (uint64(1) << bitsLeft) - 1
+			continue
+		}
+
 		var code int64
 		var first int64
 		index := 0
@@ -401,12 +490,13 @@ func DecodeHuffman(buf []byte, offset int, tokenCount int, vocabSize int) ([]int
 				if bytePos >= bufLen {
 					return nil, 0, errors.New("truncated huffman bitstream")
 				}
-				curByte = buf[bytePos]
+				acc = uint64(buf[bytePos])
 				bytePos++
 				bitsLeft = 8
 			}
 			bitsLeft--
-			bit := int64((curByte >> bitsLeft) & 1)
+			bit := int64((acc >> bitsLeft) & 1)
+			acc &= (uint64(1) << bitsLeft) - 1
 			code = (code << 1) | bit
 			cnt := int64(countsByLen[bitLen])
 			if code-cnt < first {
@@ -419,8 +509,9 @@ func DecodeHuffman(buf []byte, offset int, tokenCount int, vocabSize int) ([]int
 		if decoded < 0 {
 			return nil, 0, errors.New("invalid huffman codeword encountered")
 		}
-		tokens = append(tokens, decoded)
+		tokens[t] = decoded
 	}
+	bytePos -= bitsLeft / 8
 
 	return tokens, bytePos, nil
 }

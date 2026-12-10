@@ -2,8 +2,8 @@ package nnc
 
 import (
 	"cmp"
-	"container/heap"
 	"fmt"
+	"math"
 	"math/bits"
 	"slices"
 )
@@ -41,27 +41,19 @@ type pairRec struct {
 	inHeap     bool
 }
 
-type largePairHeap struct {
-	pids  []int32
-	pairs *[]pairRec
-}
-
-func (h *largePairHeap) Len() int { return len(h.pids) }
-func (h *largePairHeap) Less(i, j int) bool {
-	pi := (*h.pairs)[h.pids[i]]
-	pj := (*h.pairs)[h.pids[j]]
-	if pi.count != pj.count {
-		return pi.count > pj.count
-	}
-	return h.pids[i] < h.pids[j]
-}
-func (h *largePairHeap) Swap(i, j int) { h.pids[i], h.pids[j] = h.pids[j], h.pids[i] }
-func (h *largePairHeap) Push(x any)    { h.pids = append(h.pids, x.(int32)) }
-func (h *largePairHeap) Pop() any {
-	n := len(h.pids)
-	item := h.pids[n-1]
-	h.pids = h.pids[:n-1]
-	return item
+type tokenizerWorkspace struct {
+	syms         []int32
+	prevIdx      []int32
+	nextIdx      []int32
+	occPrev      []int32
+	occNext      []int32
+	pairIDAt     []int32
+	pairs        []pairRec
+	tableKeys    []uint64
+	tableVals    []int32
+	lHeap        []int32
+	largeCounts  map[int]int
+	largeValToID map[int]int32
 }
 
 type pairHashTable struct {
@@ -71,7 +63,7 @@ type pairHashTable struct {
 	used int
 }
 
-func newPairHashTable(expected int) pairHashTable {
+func newPairHashTable(expected int, ws *tokenizerWorkspace) pairHashTable {
 	capPow2 := 16
 	target := expected * 2
 	if target < 16 {
@@ -80,12 +72,24 @@ func newPairHashTable(expected int) pairHashTable {
 	for capPow2 < target {
 		capPow2 <<= 1
 	}
-	vals := make([]int32, capPow2)
+	var keys []uint64
+	var vals []int32
+	if ws != nil && cap(ws.tableKeys) >= capPow2 {
+		keys = ws.tableKeys[:capPow2]
+		clear(keys)
+	} else {
+		keys = make([]uint64, capPow2)
+	}
+	if ws != nil && cap(ws.tableVals) >= capPow2 {
+		vals = ws.tableVals[:capPow2]
+	} else {
+		vals = make([]int32, capPow2)
+	}
 	for i := range vals {
 		vals[i] = -1
 	}
 	return pairHashTable{
-		keys: make([]uint64, capPow2),
+		keys: keys,
 		vals: vals,
 		mask: uint64(capPow2 - 1),
 	}
@@ -188,24 +192,49 @@ type pairStreamState struct {
 	minCnt    int32
 	buckets   [pairBucketCap]int32
 	topBucket int32
-	lHeap     largePairHeap
+	lHeap     []int32
 }
 
-func newPairStreamState(syms []int32, minCnt int, useQueue bool) *pairStreamState {
+func ensureInt32Slice(buf []int32, n int) []int32 {
+	if cap(buf) >= n {
+		return buf[:n]
+	}
+	return make([]int32, n)
+}
+
+func newPairStreamState(syms []int32, minCnt int, useQueue bool, ws *tokenizerWorkspace) *pairStreamState {
 	n := len(syms)
+	var prevIdx, nextIdx, occPrev, occNext, pairIDAt, lHeap []int32
+	var pairs []pairRec
+	if ws != nil {
+		prevIdx = ensureInt32Slice(ws.prevIdx, n)
+		nextIdx = ensureInt32Slice(ws.nextIdx, n)
+		occPrev = ensureInt32Slice(ws.occPrev, n)
+		occNext = ensureInt32Slice(ws.occNext, n)
+		pairIDAt = ensureInt32Slice(ws.pairIDAt, n)
+		pairs = ws.pairs[:0]
+		lHeap = ws.lHeap[:0]
+	} else {
+		prevIdx = make([]int32, n)
+		nextIdx = make([]int32, n)
+		occPrev = make([]int32, n)
+		occNext = make([]int32, n)
+		pairIDAt = make([]int32, n)
+		pairs = make([]pairRec, 0, min(n, 4096))
+	}
 	st := &pairStreamState{
 		syms:      syms,
-		prevIdx:   make([]int32, n),
-		nextIdx:   make([]int32, n),
-		occPrev:   make([]int32, n),
-		occNext:   make([]int32, n),
-		pairIDAt:  make([]int32, n),
-		pairs:     make([]pairRec, 0, min(n, 4096)),
-		pairTable: newPairHashTable(min(n, 4096)),
+		prevIdx:   prevIdx,
+		nextIdx:   nextIdx,
+		occPrev:   occPrev,
+		occNext:   occNext,
+		pairIDAt:  pairIDAt,
+		pairs:     pairs,
+		pairTable: newPairHashTable(min(n, 4096), ws),
 		useQueue:  useQueue,
 		minCnt:    int32(minCnt),
+		lHeap:     lHeap,
 	}
-	st.lHeap = largePairHeap{pairs: &st.pairs}
 	if useQueue {
 		for i := range st.buckets {
 			st.buckets[i] = -1
@@ -224,6 +253,71 @@ func newPairStreamState(syms []int32, minCnt int, useQueue bool) *pairStreamStat
 		st.addOcc(int32(i), syms[i], syms[i+1])
 	}
 	return st
+}
+
+func (st *pairStreamState) saveToWorkspace(ws *tokenizerWorkspace) {
+	if ws == nil {
+		return
+	}
+	ws.syms = st.syms
+	ws.prevIdx = st.prevIdx
+	ws.nextIdx = st.nextIdx
+	ws.occPrev = st.occPrev
+	ws.occNext = st.occNext
+	ws.pairIDAt = st.pairIDAt
+	ws.pairs = st.pairs[:0]
+	ws.tableKeys = st.pairTable.keys
+	ws.tableVals = st.pairTable.vals
+	ws.lHeap = st.lHeap[:0]
+}
+
+func (st *pairStreamState) heapLess(i, j int) bool {
+	pi := st.pairs[st.lHeap[i]]
+	pj := st.pairs[st.lHeap[j]]
+	if pi.count != pj.count {
+		return pi.count > pj.count
+	}
+	return st.lHeap[i] < st.lHeap[j]
+}
+
+func (st *pairStreamState) pushLargePair(pid int32) {
+	st.lHeap = append(st.lHeap, pid)
+	i := len(st.lHeap) - 1
+	for i > 0 {
+		parent := (i - 1) >> 1
+		if !st.heapLess(i, parent) {
+			break
+		}
+		st.lHeap[i], st.lHeap[parent] = st.lHeap[parent], st.lHeap[i]
+		i = parent
+	}
+}
+
+func (st *pairStreamState) popLargePair() int32 {
+	n := len(st.lHeap)
+	top := st.lHeap[0]
+	n--
+	if n > 0 {
+		st.lHeap[0] = st.lHeap[n]
+	}
+	st.lHeap = st.lHeap[:n]
+	i := 0
+	for {
+		left := (i << 1) + 1
+		if left >= n {
+			break
+		}
+		best := left
+		if right := left + 1; right < n && st.heapLess(right, left) {
+			best = right
+		}
+		if !st.heapLess(best, i) {
+			break
+		}
+		st.lHeap[i], st.lHeap[best] = st.lHeap[best], st.lHeap[i]
+		i = best
+	}
+	return top
 }
 
 func (st *pairStreamState) detachQueue(pid int32) {
@@ -268,7 +362,7 @@ func (st *pairStreamState) attachQueue(pid int32) {
 		}
 	} else if !st.pairs[pid].inHeap {
 		st.pairs[pid].inHeap = true
-		heap.Push(&st.lHeap, pid)
+		st.pushLargePair(pid)
 	}
 }
 
@@ -380,21 +474,52 @@ func (st *pairStreamState) collectTokens() []int {
 // TokenizeIntervals finds repeated adjacent interval patterns using flat-array Re-Pair/BPE.
 // maxMerges < 0 means unlimited merges.
 func TokenizeIntervals(intervals []int, minPairCount int, maxMerges int) (TokenizationResult, error) {
+	return tokenizeIntervalsWithWorkspace(intervals, minPairCount, maxMerges, nil)
+}
+
+func tokenizeIntervalsWithWorkspace(intervals []int, minPairCount int, maxMerges int, ws *tokenizerWorkspace) (TokenizationResult, error) {
 	if minPairCount < 2 {
 		return TokenizationResult{}, fmt.Errorf("min_pair_count must be >= 2, got %d", minPairCount)
 	}
 
-	counts := make(map[int]int, 64)
+	var smallCounts [256]int
+	var largeCounts map[int]int
+	if ws != nil && ws.largeCounts != nil {
+		clear(ws.largeCounts)
+		largeCounts = ws.largeCounts
+	}
+	uniqueCount := 0
 	for _, val := range intervals {
-		counts[val]++
+		if uint(val) < 256 {
+			if smallCounts[val] == 0 {
+				uniqueCount++
+			}
+			smallCounts[val]++
+		} else {
+			if largeCounts == nil {
+				largeCounts = make(map[int]int, 16)
+			}
+			if largeCounts[val] == 0 {
+				uniqueCount++
+			}
+			largeCounts[val]++
+		}
+	}
+	if ws != nil && largeCounts != nil {
+		ws.largeCounts = largeCounts
 	}
 
 	type valFreq struct {
 		val  int
 		freq int
 	}
-	unique := make([]valFreq, 0, len(counts))
-	for val, freq := range counts {
+	unique := make([]valFreq, 0, uniqueCount)
+	for val, freq := range smallCounts {
+		if freq > 0 {
+			unique = append(unique, valFreq{val: val, freq: freq})
+		}
+	}
+	for val, freq := range largeCounts {
 		unique = append(unique, valFreq{val: val, freq: freq})
 	}
 	slices.SortFunc(unique, func(x, y valFreq) int {
@@ -405,10 +530,26 @@ func TokenizeIntervals(intervals []int, minPairCount int, maxMerges int) (Tokeni
 	})
 
 	baseIntervals := make([]int, len(unique))
-	valToID := make(map[int]int32, len(unique))
+	var smallToID [256]int32
+	var largeToID map[int]int32
+	if len(largeCounts) > 0 {
+		if ws != nil && ws.largeValToID != nil {
+			clear(ws.largeValToID)
+			largeToID = ws.largeValToID
+		} else {
+			largeToID = make(map[int]int32, len(largeCounts))
+		}
+		if ws != nil {
+			ws.largeValToID = largeToID
+		}
+	}
 	for idx, item := range unique {
 		baseIntervals[idx] = item.val
-		valToID[item.val] = int32(idx)
+		if uint(item.val) < 256 {
+			smallToID[item.val] = int32(idx)
+		} else {
+			largeToID[item.val] = int32(idx)
+		}
 	}
 
 	uSize := len(baseIntervals)
@@ -416,7 +557,11 @@ func TokenizeIntervals(intervals []int, minPairCount int, maxMerges int) (Tokeni
 	if n < 2 || maxMerges == 0 {
 		syms := make([]int, n)
 		for idx, val := range intervals {
-			syms[idx] = int(valToID[val])
+			if uint(val) < 256 {
+				syms[idx] = int(smallToID[val])
+			} else {
+				syms[idx] = int(largeToID[val])
+			}
 		}
 		return TokenizationResult{
 			BaseIntervals:  baseIntervals,
@@ -425,17 +570,26 @@ func TokenizeIntervals(intervals []int, minPairCount int, maxMerges int) (Tokeni
 		}, nil
 	}
 
-	syms := make([]int32, n)
-	for i, val := range intervals {
-		syms[i] = valToID[val]
+	var syms []int32
+	if ws != nil {
+		syms = ensureInt32Slice(ws.syms, n)
+	} else {
+		syms = make([]int32, n)
 	}
-	st := newPairStreamState(syms, minPairCount, true)
+	for i, val := range intervals {
+		if uint(val) < 256 {
+			syms[i] = smallToID[val]
+		} else {
+			syms[i] = largeToID[val]
+		}
+	}
+	st := newPairStreamState(syms, minPairCount, true, ws)
 	var pairDict []PairEntry
 
 	for maxMerges < 0 || len(pairDict) < maxMerges {
 		pid := int32(-1)
-		for st.lHeap.Len() > 0 {
-			cand := heap.Pop(&st.lHeap).(int32)
+		for len(st.lHeap) > 0 {
+			cand := st.popLargePair()
 			st.pairs[cand].inHeap = false
 			if st.pairs[cand].count >= pairBucketCap {
 				pid = cand
@@ -487,25 +641,54 @@ func TokenizeIntervals(intervals []int, minPairCount int, maxMerges int) (Tokeni
 		st.mergeAllOfPair(pid, newToken)
 	}
 
+	tokenStream := st.collectTokens()
+	st.saveToWorkspace(ws)
 	return TokenizationResult{
 		BaseIntervals:  baseIntervals,
 		PairDictionary: pairDict,
-		TokenStream:    st.collectTokens(),
+		TokenStream:    tokenStream,
 	}, nil
 }
 
 // ApplyPairDictionary replays an existing (baseIntervals, pairDict) grammar on a new interval slice.
 // Returns (tokens, true) if every value in intervals exists in baseIntervals, else (nil, false).
 func ApplyPairDictionary(intervals []int, baseIntervals []int, pairDict []PairEntry) ([]int, bool) {
-	valToID := make(map[int]int32, len(baseIntervals))
+	return applyPairDictionaryWithWorkspace(intervals, baseIntervals, pairDict, nil)
+}
+
+func applyPairDictionaryWithWorkspace(intervals []int, baseIntervals []int, pairDict []PairEntry, ws *tokenizerWorkspace) ([]int, bool) {
+	var smallToID [256]int32
+	for i := range smallToID {
+		smallToID[i] = -1
+	}
+	var largeToID map[int]int32
 	for idx, v := range baseIntervals {
-		valToID[v] = int32(idx)
+		if uint(v) < 256 {
+			smallToID[v] = int32(idx)
+		} else {
+			if largeToID == nil {
+				largeToID = make(map[int]int32, 16)
+			}
+			largeToID[v] = int32(idx)
+		}
 	}
 	n := len(intervals)
-	syms := make([]int32, n)
+	var syms []int32
+	if ws != nil {
+		syms = ensureInt32Slice(ws.syms, n)
+	} else {
+		syms = make([]int32, n)
+	}
 	for i, v := range intervals {
-		bID, ok := valToID[v]
-		if !ok {
+		var bID int32 = -1
+		if uint(v) < 256 {
+			bID = smallToID[v]
+		} else if largeToID != nil {
+			if id, ok := largeToID[v]; ok {
+				bID = id
+			}
+		}
+		if bID < 0 {
 			return nil, false
 		}
 		syms[i] = bID
@@ -518,7 +701,7 @@ func ApplyPairDictionary(intervals []int, baseIntervals []int, pairDict []PairEn
 		return out, true
 	}
 
-	st := newPairStreamState(syms, 2, false)
+	st := newPairStreamState(syms, 2, false, ws)
 	uSize := len(baseIntervals)
 	for idx, entry := range pairDict {
 		pid := st.pairTable.lookup(int32(entry.Left), int32(entry.Right))
@@ -527,7 +710,9 @@ func ApplyPairDictionary(intervals []int, baseIntervals []int, pairDict []PairEn
 		}
 		st.mergeAllOfPair(pid, int32(uSize+idx))
 	}
-	return st.collectTokens(), true
+	tokens := st.collectTokens()
+	st.saveToWorkspace(ws)
+	return tokens, true
 }
 
 // ExpandTokens expands a tokenized stream back into raw zero-intervals.
@@ -544,24 +729,40 @@ func ExpandTokens(tokenStream []int, pairDictionary []PairEntry, baseIntervals [
 		if entry.Left < 0 || entry.Left >= limit || entry.Right < 0 || entry.Right >= limit {
 			return nil, fmt.Errorf("invalid dictionary entry %d: (%d, %d) must reference symbols in [0, %d)", idx, entry.Left, entry.Right, limit)
 		}
+		if sizes[entry.Left] > math.MaxInt-sizes[entry.Right] {
+			return nil, fmt.Errorf("dictionary entry %d expanded size overflows int", idx)
+		}
 		sizes[limit] = sizes[entry.Left] + sizes[entry.Right]
 	}
 
+	totalOut := 0
+	for _, sym := range tokenStream {
+		if sym < 0 || sym >= vocabSize {
+			return nil, fmt.Errorf("token ID %d out of range [0, %d)", sym, vocabSize)
+		}
+		if totalOut <= math.MaxInt-sizes[sym] {
+			totalOut += sizes[sym]
+		} else {
+			totalOut = math.MaxInt
+		}
+	}
+
 	const maxCachedLen = 1024
-	cache := make(map[int][]int)
+	cache := make([][]int, vocabSize)
 
 	expandSmall := func(sym int) []int {
-		if cached, ok := cache[sym]; ok {
+		if cached := cache[sym]; cached != nil {
 			return cached
 		}
-		stack := []int{sym}
+		stack := make([]int, 1, 32)
+		stack[0] = sym
 		expanded := make([]int, 0, sizes[sym])
 		for len(stack) > 0 {
 			cur := stack[len(stack)-1]
 			stack = stack[:len(stack)-1]
 			if cur < uSize {
 				expanded = append(expanded, baseIntervals[cur])
-			} else if cached, ok := cache[cur]; ok {
+			} else if cached := cache[cur]; cached != nil {
 				expanded = append(expanded, cached...)
 			} else {
 				entry := pairDictionary[cur-uSize]
@@ -572,12 +773,13 @@ func ExpandTokens(tokenStream []int, pairDictionary []PairEntry, baseIntervals [
 		return expanded
 	}
 
-	out := make([]int, 0, len(tokenStream))
+	initCap := totalOut
+	if initCap > 1<<20 {
+		initCap = 1 << 20
+	}
+	out := make([]int, 0, initCap)
 	var stack []int
 	for _, sym := range tokenStream {
-		if sym < 0 || sym >= vocabSize {
-			return nil, fmt.Errorf("token ID %d out of range [0, %d)", sym, vocabSize)
-		}
 		if sym < uSize {
 			out = append(out, baseIntervals[sym])
 		} else if sizes[sym] <= maxCachedLen {
@@ -589,7 +791,7 @@ func ExpandTokens(tokenStream []int, pairDictionary []PairEntry, baseIntervals [
 				stack = stack[:len(stack)-1]
 				if cur < uSize {
 					out = append(out, baseIntervals[cur])
-				} else if cached, ok := cache[cur]; ok {
+				} else if cached := cache[cur]; cached != nil {
 					out = append(out, cached...)
 				} else {
 					entry := pairDictionary[cur-uSize]
