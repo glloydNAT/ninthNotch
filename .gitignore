@@ -1,1 +1,24 @@
+# OS / Editor
 .DS_Store
+
+# Project binary
+nnc-cli
+
+# Go compiled binaries & shared libraries
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+
+# Go test binaries & coverage/profile outputs
+*.test
+*.out
+*.coverprofile
+*.prof
+__debug_bin*
+
+# Go workspace & vendored dependencies
+go.work
+go.work.sum
+vendor/
