@@ -127,6 +127,8 @@ All benchmarks below were measured on `darwin/amd64` (`go1.27.5`) using subproce
 
 ### Compression Size & Ratio
 
+![Compression Ratio and Output Size Comparison](docs/benchmark_ratio.png)
+
 | Program | `sparse_128k` | `sparse_zeros_128k` | `text_128k` | `mixed_128k` | `random_128k` |
 | :--- | ---: | ---: | ---: | ---: | ---: |
 | **`nnc-cli` (8K chunks)** | 229 B (`0.002`) | 229 B (`0.002`) | 1,500 B (`0.011`) | 49,665 B (`0.379`) | 131,190 B (`1.001`) |
@@ -139,6 +141,8 @@ All benchmarks below were measured on `darwin/amd64` (`go1.27.5`) using subproce
 | **`lz4`** | 552 B (`0.004`) | 552 B (`0.004`) | 626 B (`0.005`) | 49,734 B (`0.379`) | 131,091 B (`1.000`) |
 
 ### Compression & Decompression Time (ms, median subprocess wall time)
+
+![Compression and Decompression Speed Comparison](docs/benchmark_speed.png)
 
 | Program | `sparse_128k` (C / D) | `sparse_zeros_128k` (C / D) | `text_128k` (C / D) | `mixed_128k` (C / D) | `random_128k` (C / D) |
 | :--- | ---: | ---: | ---: | ---: | ---: |
@@ -203,6 +207,7 @@ Because NNC decomposes inputs into `0`-intervals between `1`-bits and discovers 
 ```text
 .
 ├── go.mod                      # Go module definition (Go 1.22+)
+├── docs/                       # Benchmark comparison charts (PNG)
 ├── cmd/nnc/main.go             # Go CLI entrypoint (compress, decompress, inspect, benchmark)
 ├── internal/nnc/
 │   ├── bitstream.go            # Stages 1 & 2, MSB/LSB lookup tables, zero-RLE, reconstruction
