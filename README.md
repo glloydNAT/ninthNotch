@@ -170,6 +170,28 @@ All benchmarks below were measured on `darwin/amd64` (`clang` / `go1.27.5`) usin
 
 *(C 4 KB synthetic benchmarks via `./c/nnc-c benchmark` run in `0.00–1.60 ms` tokenize and `0.00–0.12 ms` decompress; Go microbenchmarks via `go test -bench=. -benchmem ./internal/nnc` measure `39.3 ms/op` / `8.3 MB/op` (`90 allocs`) for `BenchmarkText128K` and `20.3 ms/op` / `6.3 MB/op` (`94 allocs`) for `BenchmarkMixed128K`.)*
 
+### Practical Utility vs. Standard CLI Tools
+
+As a **general-purpose daily CLI compressor** for tarballs, backups, logs, or shell pipelines, standard tools (`zstd`, `gzip`, `lz4`, `xz`, `bzip2`) provide broader utility than NNC. Where NNC makes sense is in **zero-dependency embedded/cross-language pipelines, sub-byte bitstreams, and grammar-inspectable research**:
+
+| Dimension | Standard CLI Tools (`zstd`, `gzip`, `lz4`, `xz`, `bzip2`) | NNC (`c/nnc-c`, `nnc-cli`, `python3 -m nnc`) |
+| :--- | :--- | :--- |
+| **Compression & Speed (128 KB)** | `zstd` leads across all five tested datasets in both size (`32 B` sparse, `93 B` text, `49,223 B` mixed) and subprocess speed (`7.8–8.3 ms` C / `7.4–8.0 ms` D). `gzip -9` and `lz4` are faster on prose (`5.6–6.2 ms` vs. `44.3 ms` for `nnc-c` 32K). | `nnc-c` beats `bzip2 -9` and `xz` in speed on sparse, mixed, and random inputs (`6.5–24.6 ms` vs. `10.5–47.1 ms`), and beats `gzip -9`, `xz`, and `lz4` in output size on sparse (`81 B` vs. `164–552 B`) and mixed (`49,537 B` vs. `49,714–50,012 B`) inputs. |
+| **Streaming & Unix Pipes** | First-class `stdin`/`stdout` pipe mode (`-c`, `-d`), recursive utilities/`tar` filters, and universal OS support. | File-path CLI only (`<input>` + `-o <output>`), no `stdin`/`stdout` piping, and an experimental `NNC1` format. |
+| **Reliability & Scaling** | Built-in CRC32/xxHash frame checksums, multi-threading (`zstd -T0`, `xz -T0`), and multi-megabyte windows. | Structural validation (counts, bit alignment, Canonical Huffman Kraft bounds) rather than payload checksums; single-threaded; default `32768 B` chunks. |
+| **Introspection & Footprint** | Black-box compressed streams requiring external tooling to inspect. | Built-in grammar/chunk inspection (`inspect --dump-dict`, `--dump-chunks`, `--dump-intervals`) and wire-compatible zero-dependency C11, Go, and Python implementations. |
+
+#### When to Use NNC Instead of Standard Tools
+- **Zero-dependency C11 / Go / Python pipelines on sparse or mixed payloads (where `libzstd` is unavailable):** With `--anchor auto` (`32768 B` chunks), NNC beats `gzip -9`, `xz`, and `lz4` on both `0`-heavy and `1`-heavy sparse streams (`81 B` vs. `164–552 B`), beats `gzip -9`, `bzip2 -9`, `xz`, and `lz4` on `mixed_128k` (`49,537 B`), and runs faster in C than `bzip2 -9` and `xz` on sparse/mixed/random data (`6.5–24.6 ms`) with full wire parity across `c/libnnc.a`, Go, and Python.
+- **Unaligned / sub-byte bit-packed streams:** Data packed on 5-, 7-, 10-, or 12-bit boundaries (sensor telemetry, hardware traces) often misaligns byte-oriented LZ77 windows; operating on raw bit intervals lets Re-Pair match repeating patterns independent of 8-bit framing.
+- **Grammar-inspectable compression & education:** `inspect` exposes the exact interval sequence, chunk modes, and binary Re-Pair dictionary rules learned from an input stream.
+
+#### When to Use Standard Tools Instead
+- **Use `zstd`** for general-purpose file/stream compression (fastest overall combination of ratio, throughput, pipes, checksums, and multithreading).
+- **Use `lz4`** when minimum latency is the priority (`6.1–7.3 ms` subprocess wall time).
+- **Use `gzip`** when universal `.gz` / HTTP / OS tooling compatibility is required.
+- **Use `xz`** when maximizing compression density on large byte-aligned archives matters more than encode speed.
+
 ---
 
 ## How NNC Differs from Standard Compression Algorithms
