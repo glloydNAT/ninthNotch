@@ -16,10 +16,12 @@ from .benchmark import (
 from .bitstream import BitOrder, validate_bit_order
 from .codec import (
     DEFAULT_CHUNK_SIZE,
+    AnchorMode,
     NNCFormatError,
     compress_file,
     decompress_file,
     inspect_nnc,
+    validate_anchor_mode,
 )
 
 
@@ -64,6 +66,19 @@ def _parse_csv_bit_orders(raw: str) -> list[BitOrder]:
     return orders
 
 
+def _parse_csv_anchors(raw: str) -> list[AnchorMode]:
+    parts = [p.strip().lower() for p in raw.split(",") if p.strip()]
+    if not parts:
+        raise argparse.ArgumentTypeError("Expected at least one anchor mode ('auto', 'ones', or 'zeros').")
+    anchors: list[AnchorMode] = []
+    for part in parts:
+        try:
+            anchors.append(validate_anchor_mode(part))
+        except ValueError as exc:
+            raise argparse.ArgumentTypeError(str(exc)) from exc
+    return anchors
+
+
 def build_parser() -> argparse.ArgumentParser:
     """Create the CLI argument parser."""
     parser = argparse.ArgumentParser(
@@ -80,6 +95,12 @@ def build_parser() -> argparse.ArgumentParser:
         choices=("msb", "lsb"),
         default="msb",
         help="Bit order within each byte (default: msb).",
+    )
+    p_comp.add_argument(
+        "--anchor",
+        choices=("auto", "ones", "zeros"),
+        default="auto",
+        help="Interval anchor bit selection (default: auto).",
     )
     p_comp.add_argument(
         "--min-pair-count",
@@ -164,6 +185,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Comma-separated bit orders to sweep, e.g. msb,lsb (default: msb).",
     )
     p_bench.add_argument(
+        "--anchors",
+        type=_parse_csv_anchors,
+        default=["auto"],
+        help="Comma-separated anchor modes to sweep, e.g. auto,ones,zeros (default: auto).",
+    )
+    p_bench.add_argument(
         "--min-pair-counts",
         type=_parse_csv_ints,
         default=[3],
@@ -196,6 +223,7 @@ def _cmd_compress(args: argparse.Namespace) -> int:
         args.input,
         out_path,
         bit_order=args.bit_order,
+        anchor=args.anchor,
         min_pair_count=args.min_pair_count,
         max_merges=args.max_merges,
         zero_rle=False if args.no_zero_rle else None,
@@ -211,8 +239,8 @@ def _cmd_compress(args: argparse.Namespace) -> int:
         print(f"Ratio / Saved:   {metrics.ratio:.4f} ({savings:+.2f}%)")
         print(
             f"Mode / BitOrder: {metrics.mode} / {metrics.bit_order} "
-            f"(chunks={metrics.chunk_count}, zero_rle={metrics.zero_rle}, "
-            f"entropy={metrics.entropy_coding})"
+            f"(anchor={metrics.anchor}, chunks={metrics.chunk_count}, "
+            f"zero_rle={metrics.zero_rle}, entropy={metrics.entropy_coding})"
         )
         print(f"1s count:        {metrics.ones_count}")
         print(f"Intervals:       {metrics.interval_count} (unique={metrics.unique_intervals})")
@@ -245,7 +273,7 @@ def _cmd_inspect(args: argparse.Namespace) -> int:
     print(f"Bit order:           {report.bit_order} (flags=0x{report.flags:02x})")
     print(
         f"Mode / Entropy:      {report.mode} / {report.entropy_coding} "
-        f"(chunks={report.chunk_count}, zero_rle={report.zero_rle})"
+        f"(anchor={report.anchor}, chunks={report.chunk_count}, zero_rle={report.zero_rle})"
     )
     print(f"Compressed size:     {report.compressed_bytes} bytes")
     print(f"Reconstructed size:  {report.reconstructed_bytes} bytes")
@@ -272,8 +300,9 @@ def _cmd_inspect(args: argparse.Namespace) -> int:
         for ch in report.chunks:
             print(
                 f"  chunk[{ch.index}]: {ch.reconstructed_bytes}B -> {ch.compressed_bytes}B "
-                f"mode={ch.mode} rle={ch.zero_rle} reuse={ch.reused_dict} entropy={ch.entropy_coding} "
-                f"1s={ch.ones_count} U/D/L={ch.unique_intervals}/{ch.dictionary_size}/{ch.token_stream_length}"
+                f"mode={ch.mode} anchor={ch.anchor} rle={ch.zero_rle} reuse={ch.reused_dict} "
+                f"entropy={ch.entropy_coding} 1s={ch.ones_count} "
+                f"U/D/L={ch.unique_intervals}/{ch.dictionary_size}/{ch.token_stream_length}"
             )
 
     if args.dump_intervals and report.intervals is not None:
@@ -295,6 +324,7 @@ def _cmd_benchmark(args: argparse.Namespace) -> int:
     results = run_benchmarks(
         datasets,
         bit_orders=args.bit_orders,
+        anchors=args.anchors,
         min_pair_counts=args.min_pair_counts,
         max_merges=args.max_merges,
         chunk_size=args.chunk_size,

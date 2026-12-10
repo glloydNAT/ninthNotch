@@ -33,6 +33,7 @@ class TestCLI(unittest.TestCase):
                 )
             self.assertEqual(rc, 0)
             self.assertIn("/ lsb", buf.getvalue())
+            self.assertIn("anchor=", buf.getvalue())
             self.assertTrue(nnc_file.exists())
 
             insp_buf = io.StringIO()
@@ -87,6 +88,7 @@ class TestCLI(unittest.TestCase):
             self.assertEqual(rc, 0)
             self.assertIn("Chunks (", insp_buf.getvalue())
             self.assertIn("chunk[0]:", insp_buf.getvalue())
+            self.assertIn("anchor=", insp_buf.getvalue())
 
             rc = main(["decompress", str(nnc_file), "-o", str(restored)])
             self.assertEqual(rc, 0)
@@ -112,6 +114,8 @@ class TestCLI(unittest.TestCase):
                         "--synthetic",
                         "--bit-orders",
                         "msb,lsb",
+                        "--anchors",
+                        "auto,zeros",
                         "--min-pair-counts",
                         "2,3",
                         "--json",
@@ -119,8 +123,8 @@ class TestCLI(unittest.TestCase):
                 )
             self.assertEqual(rc, 0)
             records = json.loads(json_buf.getvalue())
-            # (1 file + 6 synthetic datasets) * 2 bit orders * 2 min_pair_counts = 28
-            self.assertEqual(len(records), 28)
+            # (1 file + 7 synthetic datasets) * 2 bit orders * 2 anchors * 2 min_pair_counts = 64
+            self.assertEqual(len(records), 64)
             self.assertTrue(all(r["roundtrip_ok"] for r in records))
 
             table_buf = io.StringIO()
@@ -128,7 +132,27 @@ class TestCLI(unittest.TestCase):
                 rc = main(["benchmark", str(src)])
             self.assertEqual(rc, 0)
             self.assertIn("Dataset", table_buf.getvalue())
+            self.assertIn("Anchor", table_buf.getvalue())
             self.assertIn("yes", table_buf.getvalue())
+
+    def test_cli_explicit_anchor_flag(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            src = tmp_dir / "ones.bin"
+            nnc_file = tmp_dir / "ones.nnc"
+            restored = tmp_dir / "ones.restored.bin"
+            data = b"\xff" * 512
+            src.write_bytes(data)
+
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = main(["compress", str(src), "-o", str(nnc_file), "--anchor", "zeros", "--stats"])
+            self.assertEqual(rc, 0)
+            self.assertIn("anchor=zeros", buf.getvalue())
+
+            rc = main(["decompress", str(nnc_file), "-o", str(restored)])
+            self.assertEqual(rc, 0)
+            self.assertEqual(restored.read_bytes(), data)
 
 
 if __name__ == "__main__":

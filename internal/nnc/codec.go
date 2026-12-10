@@ -21,16 +21,37 @@ const (
 	FlagZeroRLE      = 0x08
 	FlagChunked      = 0x10
 	FlagReuseDict    = 0x20
-	FlagReservedMask = 0xC0
+	FlagZeroAnchor   = 0x40
+	FlagReservedMask = 0x80
 
 	DefaultChunkSize   = 32768
 	subWindowSize      = 2048
 	minAdaptiveChunkSz = 4096
 )
 
+// AnchorMode controls which bit value anchors Stage 2 interval extraction.
+type AnchorMode string
+
+const (
+	AnchorAuto  AnchorMode = "auto"
+	AnchorOnes  AnchorMode = "ones"
+	AnchorZeros AnchorMode = "zeros"
+)
+
+// ValidateAnchorMode checks that mode is "auto", "ones", or "zeros".
+func ValidateAnchorMode(mode AnchorMode) (AnchorMode, error) {
+	switch mode {
+	case AnchorAuto, AnchorOnes, AnchorZeros:
+		return mode, nil
+	default:
+		return "", fmt.Errorf("unsupported anchor mode %q; expected \"auto\", \"ones\", or \"zeros\"", mode)
+	}
+}
+
 // CompressOptions configures NNC compression stages.
 type CompressOptions struct {
 	BitOrder           BitOrder
+	Anchor             AnchorMode
 	MinPairCount       int
 	MaxMerges          int // < 0 means unlimited
 	ZeroRLE            *bool
@@ -43,6 +64,7 @@ type CompressOptions struct {
 func DefaultOptions() CompressOptions {
 	return CompressOptions{
 		BitOrder:     BitOrderMSB,
+		Anchor:       AnchorAuto,
 		MinPairCount: 3,
 		MaxMerges:    -1,
 		ChunkSize:    DefaultChunkSize,
@@ -54,6 +76,7 @@ type ChunkSummary struct {
 	Index              int
 	Mode               string
 	BitOrder           BitOrder
+	Anchor             string
 	ZeroRLE            bool
 	ReusedDict         bool
 	EntropyCoding      string
@@ -72,6 +95,7 @@ type CompressionMetrics struct {
 	CompressedBytes   int
 	Ratio             float64
 	BitOrder          BitOrder
+	Anchor            string
 	Mode              string
 	ZeroRLE           bool
 	EntropyCoding     string
@@ -92,6 +116,7 @@ type CompressionMetrics struct {
 type InspectReport struct {
 	BitOrder           BitOrder
 	Flags              byte
+	Anchor             string
 	Mode               string
 	ZeroRLE            bool
 	ReusedDict         bool
@@ -113,15 +138,41 @@ type InspectReport struct {
 
 type chunkDictState struct {
 	zeroRLE        bool
+	zeroAnchor     bool
 	baseIntervals  []int
 	pairDictionary []PairEntry
 }
 
-func buildChunkDictState(zeroRLE bool, tok TokenizationResult) *chunkDictState {
+func buildChunkDictState(zeroRLE bool, zeroAnchor bool, tok TokenizationResult) *chunkDictState {
 	return &chunkDictState{
 		zeroRLE:        zeroRLE,
+		zeroAnchor:     zeroAnchor,
 		baseIntervals:  tok.BaseIntervals,
 		pairDictionary: tok.PairDictionary,
+	}
+}
+
+func invertBytes(data []byte) []byte {
+	out := make([]byte, len(data))
+	i := 0
+	for ; i+8 <= len(data); i += 8 {
+		v := binary.LittleEndian.Uint64(data[i:]) ^ 0xFFFFFFFFFFFFFFFF
+		binary.LittleEndian.PutUint64(out[i:], v)
+	}
+	for ; i < len(data); i++ {
+		out[i] = data[i] ^ 0xFF
+	}
+	return out
+}
+
+func invertBytesInPlace(data []byte) {
+	i := 0
+	for ; i+8 <= len(data); i += 8 {
+		v := binary.LittleEndian.Uint64(data[i:]) ^ 0xFFFFFFFFFFFFFFFF
+		binary.LittleEndian.PutUint64(data[i:], v)
+	}
+	for ; i < len(data); i++ {
+		data[i] ^= 0xFF
 	}
 }
 
@@ -228,6 +279,7 @@ func serializeNNCCandidate(
 	onesCount int,
 	tok TokenizationResult,
 	zeroRLE bool,
+	zeroAnchor bool,
 	useHuffman *bool,
 ) ([]byte, int, string, error) {
 	var baseFlags byte
@@ -236,6 +288,9 @@ func serializeNNCCandidate(
 	}
 	if zeroRLE {
 		baseFlags |= FlagZeroRLE
+	}
+	if zeroAnchor {
+		baseFlags |= FlagZeroAnchor
 	}
 
 	prefix := make([]byte, 0, 64)
@@ -265,6 +320,7 @@ func serializeReusedDictBlock(
 	tokenStream []int,
 	vocabSize int,
 	zeroRLE bool,
+	zeroAnchor bool,
 	useHuffman *bool,
 ) ([]byte, int, string, error) {
 	var baseFlags byte = FlagReuseDict
@@ -273,6 +329,9 @@ func serializeReusedDictBlock(
 	}
 	if zeroRLE {
 		baseFlags |= FlagZeroRLE
+	}
+	if zeroAnchor {
+		baseFlags |= FlagZeroAnchor
 	}
 
 	prefix := make([]byte, 0, 32)
@@ -351,15 +410,33 @@ func isLikelyIncompressible(data []byte) bool {
 	return float64(unique)/float64(totalBigrams) >= 0.94
 }
 
+func chooseAnchor(onesCount int, totalBits int, mode AnchorMode, prevDict *chunkDictState) bool {
+	if mode == AnchorOnes {
+		return false
+	}
+	if mode == AnchorZeros {
+		return true
+	}
+	if prevDict == nil {
+		return onesCount > (totalBits / 2)
+	}
+	if prevDict.zeroAnchor {
+		zerosCount := totalBits - onesCount
+		return zerosCount*10 <= totalBits*6
+	}
+	return onesCount*10 > totalBits*6
+}
+
 func tryReusePrevDict(
 	order BitOrder,
 	onesCount int,
 	seq []int,
 	useRLE bool,
+	zeroAnchor bool,
 	prevDict *chunkDictState,
 	useHuffman *bool,
 ) ([]byte, int, int, string, bool, error) {
-	if prevDict == nil || useRLE != prevDict.zeroRLE {
+	if prevDict == nil || useRLE != prevDict.zeroRLE || zeroAnchor != prevDict.zeroAnchor {
 		return nil, 0, 0, "", false, nil
 	}
 
@@ -374,6 +451,7 @@ func tryReusePrevDict(
 		tokens,
 		vocabSize,
 		useRLE,
+		zeroAnchor,
 		useHuffman,
 	)
 	if err != nil {
@@ -392,40 +470,43 @@ func compressBlockWithOptionalDict(
 		t0 := time.Now()
 		onesCount := CountOnes(data)
 		t1 := time.Now()
-		var rawFlags byte = FlagRaw
-		if opts.BitOrder == BitOrderLSB {
-			rawFlags |= FlagLSB
-		}
-		rawPayload := make([]byte, 5+inputLen)
-		copy(rawPayload[:4], Magic)
-		rawPayload[4] = rawFlags
-		copy(rawPayload[5:], data)
-		t2 := time.Now()
-
-		return rawPayload, CompressionMetrics{
-			InputBytes:        inputLen,
-			CompressedBytes:   len(rawPayload),
-			Ratio:             float64(len(rawPayload)) / float64(inputLen),
-			BitOrder:          opts.BitOrder,
-			Mode:              "raw",
-			ZeroRLE:           false,
-			EntropyCoding:     "raw",
-			OnesCount:         onesCount,
-			IntervalCount:     onesCount + 1,
-			BitWidth:          8,
-			ExtractSeconds:    t1.Sub(t0).Seconds(),
-			TokenizeSeconds:   0,
-			SerializeSeconds:  t2.Sub(t1).Seconds(),
-			ChunkCount:        1,
-		}, prevDict, nil
+		return makeRawFallback(data, opts.BitOrder, onesCount, onesCount+1, t1.Sub(t0).Seconds(), 0, prevDict)
 	}
 
 	t0 := time.Now()
-	onesCount, rawIntervals, err := ExtractOnesAndIntervals(data, opts.BitOrder)
+	var origOnes, anchorOnes int
+	var rawIntervals []int
+	var zeroAnchor bool
+	var err error
+	if opts.Anchor == AnchorAuto {
+		origOnes = CountOnes(data)
+		zeroAnchor = chooseAnchor(origOnes, inputLen*8, opts.Anchor, prevDict)
+		working := data
+		if zeroAnchor {
+			working = invertBytes(data)
+		}
+		anchorOnes, rawIntervals, err = ExtractOnesAndIntervals(working, opts.BitOrder)
+	} else {
+		zeroAnchor = opts.Anchor == AnchorZeros
+		working := data
+		if zeroAnchor {
+			working = invertBytes(data)
+		}
+		anchorOnes, rawIntervals, err = ExtractOnesAndIntervals(working, opts.BitOrder)
+		if zeroAnchor {
+			origOnes = inputLen*8 - anchorOnes
+		} else {
+			origOnes = anchorOnes
+		}
+	}
 	if err != nil {
 		return nil, CompressionMetrics{}, prevDict, err
 	}
 	t1 := time.Now()
+	anchorTag := "ones"
+	if zeroAnchor {
+		anchorTag = "zeros"
+	}
 
 	useRLE := false
 	if opts.ZeroRLE != nil {
@@ -451,9 +532,10 @@ func compressBlockWithOptionalDict(
 	if prevDict != nil {
 		reusePayload, reuseTokLen, reuseBitWidth, reuseEntropy, reuseOK, err = tryReusePrevDict(
 			opts.BitOrder,
-			onesCount,
+			anchorOnes,
 			seq,
 			useRLE,
+			zeroAnchor,
 			prevDict,
 			opts.UseHuffman,
 		)
@@ -464,7 +546,7 @@ func compressBlockWithOptionalDict(
 		if reuseOK && (len(reusePayload) <= 128 || reuseTokLen*4 <= len(seq)) {
 			tDone := time.Now()
 			if !opts.DisableRawFallback && len(reusePayload) >= 5+inputLen {
-				return makeRawFallback(data, opts.BitOrder, onesCount, len(rawIntervals), t1.Sub(t0).Seconds(), tDone.Sub(tt0).Seconds(), prevDict)
+				return makeRawFallback(data, opts.BitOrder, origOnes, origOnes+1, t1.Sub(t0).Seconds(), tDone.Sub(tt0).Seconds(), prevDict)
 			}
 			ratio := 0.0
 			if inputLen > 0 {
@@ -475,10 +557,11 @@ func compressBlockWithOptionalDict(
 				CompressedBytes:   len(reusePayload),
 				Ratio:             ratio,
 				BitOrder:          opts.BitOrder,
+				Anchor:            anchorTag,
 				Mode:              "nnc",
 				ZeroRLE:           useRLE,
 				EntropyCoding:     reuseEntropy,
-				OnesCount:         onesCount,
+				OnesCount:         origOnes,
 				IntervalCount:     len(rawIntervals),
 				UniqueIntervals:   0,
 				DictionarySize:    0,
@@ -501,9 +584,10 @@ func compressBlockWithOptionalDict(
 	ts0 := time.Now()
 	payload, bitWidth, entropyMode, err := serializeNNCCandidate(
 		opts.BitOrder,
-		onesCount,
+		anchorOnes,
 		tok,
 		useRLE,
+		zeroAnchor,
 		opts.UseHuffman,
 	)
 	if err != nil {
@@ -513,7 +597,7 @@ func compressBlockWithOptionalDict(
 
 	if reuseOK && len(reusePayload) <= len(payload) {
 		if !opts.DisableRawFallback && len(reusePayload) >= 5+inputLen {
-			return makeRawFallback(data, opts.BitOrder, onesCount, len(rawIntervals), t1.Sub(t0).Seconds(), tt1.Sub(tt0).Seconds(), prevDict)
+			return makeRawFallback(data, opts.BitOrder, origOnes, origOnes+1, t1.Sub(t0).Seconds(), tt1.Sub(tt0).Seconds(), prevDict)
 		}
 		ratio := 0.0
 		if inputLen > 0 {
@@ -524,10 +608,11 @@ func compressBlockWithOptionalDict(
 			CompressedBytes:   len(reusePayload),
 			Ratio:             ratio,
 			BitOrder:          opts.BitOrder,
+			Anchor:            anchorTag,
 			Mode:              "nnc",
 			ZeroRLE:           useRLE,
 			EntropyCoding:     reuseEntropy,
-			OnesCount:         onesCount,
+			OnesCount:         origOnes,
 			IntervalCount:     len(rawIntervals),
 			UniqueIntervals:   0,
 			DictionarySize:    0,
@@ -541,10 +626,10 @@ func compressBlockWithOptionalDict(
 	}
 
 	if !opts.DisableRawFallback && len(payload) >= 5+inputLen {
-		return makeRawFallback(data, opts.BitOrder, onesCount, len(rawIntervals), t1.Sub(t0).Seconds(), tt1.Sub(tt0).Seconds(), prevDict)
+		return makeRawFallback(data, opts.BitOrder, origOnes, origOnes+1, t1.Sub(t0).Seconds(), tt1.Sub(tt0).Seconds(), prevDict)
 	}
 
-	newDict := buildChunkDictState(useRLE, tok)
+	newDict := buildChunkDictState(useRLE, zeroAnchor, tok)
 	ratio := 0.0
 	if inputLen > 0 {
 		ratio = float64(len(payload)) / float64(inputLen)
@@ -554,10 +639,11 @@ func compressBlockWithOptionalDict(
 		CompressedBytes:   len(payload),
 		Ratio:             ratio,
 		BitOrder:          opts.BitOrder,
+		Anchor:            anchorTag,
 		Mode:              "nnc",
 		ZeroRLE:           useRLE,
 		EntropyCoding:     entropyMode,
-		OnesCount:         onesCount,
+		OnesCount:         origOnes,
 		IntervalCount:     len(rawIntervals),
 		UniqueIntervals:   len(tok.BaseIntervals),
 		DictionarySize:    len(tok.PairDictionary),
@@ -599,6 +685,7 @@ func makeRawFallback(
 		CompressedBytes:  len(rawPayload),
 		Ratio:            ratio,
 		BitOrder:         order,
+		Anchor:           "raw",
 		Mode:             "raw",
 		ZeroRLE:          false,
 		EntropyCoding:    "raw",
@@ -612,24 +699,58 @@ func makeRawFallback(
 	}, prevDict, nil
 }
 
-func nextAdaptiveChunkEnd(data []byte, offset int, maxChunkSize int, disableRawFallback bool) int {
+func classifySubWindow(win []byte, allowRawFallback bool) string {
+	if allowRawFallback && isLikelyIncompressible(win) {
+		return "raw"
+	}
+	totalBits := len(win) * 8
+	if totalBits == 0 {
+		return "neutral"
+	}
+	ones := CountOnes(win)
+	if ones*100 <= totalBits*35 {
+		return "ones"
+	}
+	if ones*100 >= totalBits*65 {
+		return "zeros"
+	}
+	return "neutral"
+}
+
+func nextAdaptiveChunkEnd(data []byte, offset int, maxChunkSize int, disableRawFallback bool, anchor AnchorMode) int {
 	limit := offset + maxChunkSize
 	if limit > len(data) {
 		limit = len(data)
 	}
-	if disableRawFallback || maxChunkSize < minAdaptiveChunkSz || limit-offset <= subWindowSize {
+	adaptive := (!disableRawFallback || anchor == AnchorAuto) && maxChunkSize >= minAdaptiveChunkSz
+	if !adaptive || limit-offset <= subWindowSize {
 		return limit
 	}
 
-	firstWin := data[offset : offset+subWindowSize]
-	firstIncomp := isLikelyIncompressible(firstWin)
+	firstCls := classifySubWindow(data[offset:offset+subWindowSize], !disableRawFallback)
+	firstIsRaw := firstCls == "raw"
+	activeBias := ""
+	if firstCls == "ones" || firstCls == "zeros" {
+		activeBias = firstCls
+	}
 	for pos := offset + subWindowSize; pos < limit; pos += subWindowSize {
 		winEnd := pos + subWindowSize
 		if winEnd > limit {
 			winEnd = limit
 		}
-		if winEnd-pos >= 256 && isLikelyIncompressible(data[pos:winEnd]) != firstIncomp {
+		if winEnd-pos < 256 {
+			continue
+		}
+		cls := classifySubWindow(data[pos:winEnd], !disableRawFallback)
+		if (cls == "raw") != firstIsRaw {
 			return pos
+		}
+		if anchor == AnchorAuto && (cls == "ones" || cls == "zeros") {
+			if activeBias == "" {
+				activeBias = cls
+			} else if cls != activeBias {
+				return pos
+			}
 		}
 	}
 	return limit
@@ -644,6 +765,7 @@ func aggregateChunkMetrics(
 	overheadSerializeSeconds float64,
 ) CompressionMetrics {
 	entropyModes := make(map[string]struct{})
+	anchorModes := make(map[string]struct{})
 	var onesCount, intervalCount, uniqueIntervals, dictSize, tokenLen int
 	maxBitWidth := 1
 	anyZeroRLE := false
@@ -651,6 +773,7 @@ func aggregateChunkMetrics(
 
 	for _, m := range chunkMetrics {
 		entropyModes[m.EntropyCoding] = struct{}{}
+		anchorModes[m.Anchor] = struct{}{}
 		onesCount += m.OnesCount
 		intervalCount += m.IntervalCount
 		uniqueIntervals += m.UniqueIntervals
@@ -673,6 +796,12 @@ func aggregateChunkMetrics(
 			entropy = k
 		}
 	}
+	anchor := "mixed"
+	if len(anchorModes) == 1 {
+		for k := range anchorModes {
+			anchor = k
+		}
+	}
 
 	ratio := 0.0
 	if inputBytes > 0 {
@@ -684,6 +813,7 @@ func aggregateChunkMetrics(
 		CompressedBytes:   compressedBytes,
 		Ratio:             ratio,
 		BitOrder:          order,
+		Anchor:            anchor,
 		Mode:              "chunked",
 		ZeroRLE:           anyZeroRLE,
 		EntropyCoding:     entropy,
@@ -711,6 +841,14 @@ func CompressBytesWithStats(data []byte, opts CompressOptions) ([]byte, Compress
 		return nil, CompressionMetrics{}, err
 	}
 	opts.BitOrder = order
+	if opts.Anchor == "" {
+		opts.Anchor = AnchorAuto
+	}
+	anchorMode, err := ValidateAnchorMode(opts.Anchor)
+	if err != nil {
+		return nil, CompressionMetrics{}, err
+	}
+	opts.Anchor = anchorMode
 	if opts.MinPairCount == 0 {
 		opts.MinPairCount = 3
 	}
@@ -720,7 +858,7 @@ func CompressBytesWithStats(data []byte, opts CompressOptions) ([]byte, Compress
 		return payload, m, err
 	}
 
-	firstEnd := nextAdaptiveChunkEnd(data, 0, opts.ChunkSize, opts.DisableRawFallback)
+	firstEnd := nextAdaptiveChunkEnd(data, 0, opts.ChunkSize, opts.DisableRawFallback, opts.Anchor)
 	if firstEnd == len(data) {
 		payload, m, _, err := compressBlockWithOptionalDict(data, opts, nil)
 		return payload, m, err
@@ -739,7 +877,7 @@ func CompressBytesWithStats(data []byte, opts CompressOptions) ([]byte, Compress
 	var prevDict *chunkDictState
 	var chunkMetrics []CompressionMetrics
 	for offset := 0; offset < len(data); {
-		end := nextAdaptiveChunkEnd(data, offset, opts.ChunkSize, opts.DisableRawFallback)
+		end := nextAdaptiveChunkEnd(data, offset, opts.ChunkSize, opts.DisableRawFallback, opts.Anchor)
 		chunkPayload, cm, nextDict, err := compressBlockWithOptionalDict(data[offset:end], opts, prevDict)
 		if err != nil {
 			return nil, CompressionMetrics{}, err
@@ -771,8 +909,9 @@ func readAdaptiveChunkFromStream(
 	carry []byte,
 	maxChunkSize int,
 	disableRawFallback bool,
+	anchor AnchorMode,
 ) (chunk []byte, nextCarry []byte, err error) {
-	adaptive := !disableRawFallback && maxChunkSize >= minAdaptiveChunkSz
+	adaptive := (!disableRawFallback || anchor == AnchorAuto) && maxChunkSize >= minAdaptiveChunkSz
 	if !adaptive {
 		buf := make([]byte, maxChunkSize)
 		n, rerr := io.ReadFull(inF, buf)
@@ -783,18 +922,32 @@ func readAdaptiveChunkFromStream(
 	}
 
 	chunkBuf := make([]byte, 0, maxChunkSize)
-	var firstIncomp bool
+	var firstIsRaw bool
+	var activeBias string
 	hasFirst := false
 
 	consumeWindow := func(win []byte) (flushed bool) {
+		cls := classifySubWindow(win, !disableRawFallback)
 		if !hasFirst {
-			firstIncomp = isLikelyIncompressible(win)
+			firstIsRaw = cls == "raw"
+			if cls == "ones" || cls == "zeros" {
+				activeBias = cls
+			}
 			hasFirst = true
 			chunkBuf = append(chunkBuf, win...)
 			return false
 		}
-		if len(win) >= 256 && isLikelyIncompressible(win) != firstIncomp {
-			return true
+		if len(win) >= 256 {
+			if (cls == "raw") != firstIsRaw {
+				return true
+			}
+			if anchor == AnchorAuto && (cls == "ones" || cls == "zeros") {
+				if activeBias == "" {
+					activeBias = cls
+				} else if cls != activeBias {
+					return true
+				}
+			}
 		}
 		chunkBuf = append(chunkBuf, win...)
 		return false
@@ -841,6 +994,14 @@ func CompressFile(inputPath string, outputPath string, opts CompressOptions) (Co
 		return CompressionMetrics{}, err
 	}
 	opts.BitOrder = order
+	if opts.Anchor == "" {
+		opts.Anchor = AnchorAuto
+	}
+	anchorMode, err := ValidateAnchorMode(opts.Anchor)
+	if err != nil {
+		return CompressionMetrics{}, err
+	}
+	opts.Anchor = anchorMode
 	if opts.MinPairCount == 0 {
 		opts.MinPairCount = 3
 	}
@@ -866,13 +1027,13 @@ func CompressFile(inputPath string, outputPath string, opts CompressOptions) (Co
 	}
 	defer inF.Close()
 
-	firstChunk, carry, err := readAdaptiveChunkFromStream(inF, nil, opts.ChunkSize, opts.DisableRawFallback)
+	firstChunk, carry, err := readAdaptiveChunkFromStream(inF, nil, opts.ChunkSize, opts.DisableRawFallback, opts.Anchor)
 	if err != nil {
 		return CompressionMetrics{}, err
 	}
 	var secondChunk []byte
 	if len(carry) > 0 || len(firstChunk) > 0 {
-		secondChunk, carry, err = readAdaptiveChunkFromStream(inF, carry, opts.ChunkSize, opts.DisableRawFallback)
+		secondChunk, carry, err = readAdaptiveChunkFromStream(inF, carry, opts.ChunkSize, opts.DisableRawFallback, opts.Anchor)
 		if err != nil {
 			return CompressionMetrics{}, err
 		}
@@ -942,7 +1103,7 @@ func CompressFile(inputPath string, outputPath string, opts CompressOptions) (Co
 
 		pending = nextChunk
 		if len(pending) > 0 {
-			nextChunk, carry, err = readAdaptiveChunkFromStream(inF, carry, opts.ChunkSize, opts.DisableRawFallback)
+			nextChunk, carry, err = readAdaptiveChunkFromStream(inF, carry, opts.ChunkSize, opts.DisableRawFallback, opts.Anchor)
 			if err != nil {
 				return CompressionMetrics{}, err
 			}
@@ -980,6 +1141,7 @@ type parsedBlock struct {
 	flags         byte
 	mode          string
 	zeroRLE       bool
+	zeroAnchor    bool
 	reusedDict    bool
 	entropyCoding string
 	onesCount     int
@@ -1009,7 +1171,7 @@ func parseSingleBlockPayload(payload []byte, prevDict *decodedDictState) (parsed
 	}
 
 	if flags&FlagRaw != 0 {
-		if flags&(FlagHuffman|FlagZeroRLE|FlagReuseDict) != 0 {
+		if flags&(FlagHuffman|FlagZeroRLE|FlagReuseDict|FlagZeroAnchor) != 0 {
 			return parsedBlock{}, prevDict, fmt.Errorf("invalid raw container flags=0x%02x", flags)
 		}
 		rawBytes := payload[5:]
@@ -1027,6 +1189,7 @@ func parseSingleBlockPayload(payload []byte, prevDict *decodedDictState) (parsed
 	zeroRLE := flags&FlagZeroRLE != 0
 	useHuffman := flags&FlagHuffman != 0
 	reusedDict := flags&FlagReuseDict != 0
+	zeroAnchor := flags&FlagZeroAnchor != 0
 	entropyMode := "fixed"
 	if useHuffman {
 		entropyMode = "huffman"
@@ -1125,6 +1288,7 @@ func parseSingleBlockPayload(payload []byte, prevDict *decodedDictState) (parsed
 		flags:         flags,
 		mode:          "nnc",
 		zeroRLE:       zeroRLE,
+		zeroAnchor:    zeroAnchor,
 		reusedDict:    reusedDict,
 		entropyCoding: entropyMode,
 		onesCount:     onesCount,
@@ -1163,6 +1327,9 @@ func decompressSingleBlock(payload []byte, prevDict *decodedDictState) ([]byte, 
 	if err != nil {
 		return nil, prevDict, err
 	}
+	if blk.zeroAnchor {
+		invertBytesInPlace(res)
+	}
 	return res, nextDict, nil
 }
 
@@ -1173,7 +1340,7 @@ func validateOuterChunkedHeader(magic []byte, flags byte) (BitOrder, error) {
 	if flags&FlagReservedMask != 0 {
 		return "", fmt.Errorf("unsupported reserved flag bits in flags=0x%02x", flags)
 	}
-	if flags&(FlagRaw|FlagHuffman|FlagZeroRLE|FlagReuseDict) != 0 {
+	if flags&(FlagRaw|FlagHuffman|FlagZeroRLE|FlagReuseDict|FlagZeroAnchor) != 0 {
 		return "", fmt.Errorf("invalid chunked container flags=0x%02x", flags)
 	}
 	if flags&FlagLSB != 0 {
@@ -1372,6 +1539,7 @@ func inspectSingleBlock(payload []byte, prevDict *decodedDictState, includeInter
 		return InspectReport{
 			BitOrder:           blk.order,
 			Flags:              blk.flags,
+			Anchor:             "raw",
 			Mode:               "raw",
 			EntropyCoding:      "raw",
 			OnesCount:          blk.onesCount,
@@ -1411,10 +1579,28 @@ func inspectSingleBlock(payload []byte, prevDict *decodedDictState, includeInter
 	if reconstructed > 0 {
 		ratio = float64(compressedBytes) / float64(reconstructed)
 	}
+	origOnes := blk.onesCount
+	anchorTag := "ones"
+	if blk.zeroAnchor {
+		origOnes = totalBits - blk.onesCount
+		anchorTag = "zeros"
+	}
 
 	var keptIntervals []int
 	if includeIntervals {
-		keptIntervals = intervals
+		if blk.zeroAnchor {
+			recBytes, err := ReconstructBytes(blk.onesCount, intervals, blk.order)
+			if err != nil {
+				return InspectReport{}, prevDict, err
+			}
+			invertBytesInPlace(recBytes)
+			_, keptIntervals, err = ExtractOnesAndIntervals(recBytes, blk.order)
+			if err != nil {
+				return InspectReport{}, prevDict, err
+			}
+		} else {
+			keptIntervals = intervals
+		}
 	}
 
 	uCount := len(blk.tok.BaseIntervals)
@@ -1432,11 +1618,12 @@ func inspectSingleBlock(payload []byte, prevDict *decodedDictState, includeInter
 	return InspectReport{
 		BitOrder:           blk.order,
 		Flags:              blk.flags,
+		Anchor:             anchorTag,
 		Mode:               "nnc",
 		ZeroRLE:            blk.zeroRLE,
 		ReusedDict:         blk.reusedDict,
 		EntropyCoding:      blk.entropyCoding,
-		OnesCount:          blk.onesCount,
+		OnesCount:          origOnes,
 		UniqueIntervals:    uCount,
 		DictionarySize:     dCount,
 		TokenStreamLength:  len(blk.tok.TokenStream),
@@ -1481,6 +1668,7 @@ func InspectNNC(payload []byte, includeIntervals bool) (InspectReport, error) {
 	anyZeroRLE := false
 	anyReusedDict := false
 	entropyModes := make(map[string]struct{})
+	anchorModes := make(map[string]struct{})
 	var prevDict *decodedDictState
 
 	for idx, cp := range chunkPayloads {
@@ -1493,6 +1681,7 @@ func InspectNNC(payload []byte, includeIntervals bool) (InspectReport, error) {
 			Index:              idx,
 			Mode:               sub.Mode,
 			BitOrder:           sub.BitOrder,
+			Anchor:             sub.Anchor,
 			ZeroRLE:            sub.ZeroRLE,
 			ReusedDict:         sub.ReusedDict,
 			EntropyCoding:      sub.EntropyCoding,
@@ -1519,6 +1708,7 @@ func InspectNNC(payload []byte, includeIntervals bool) (InspectReport, error) {
 			anyReusedDict = true
 		}
 		entropyModes[sub.EntropyCoding] = struct{}{}
+		anchorModes[sub.Anchor] = struct{}{}
 
 		if includeIntervals {
 			if len(allIntervals) == 0 {
@@ -1536,6 +1726,12 @@ func InspectNNC(payload []byte, includeIntervals bool) (InspectReport, error) {
 			entropy = k
 		}
 	}
+	anchor := "mixed"
+	if len(anchorModes) == 1 {
+		for k := range anchorModes {
+			anchor = k
+		}
+	}
 	ratio := 0.0
 	if totalReconstructed > 0 {
 		ratio = float64(len(payload)) / float64(totalReconstructed)
@@ -1544,6 +1740,7 @@ func InspectNNC(payload []byte, includeIntervals bool) (InspectReport, error) {
 	return InspectReport{
 		BitOrder:           order,
 		Flags:              flags,
+		Anchor:             anchor,
 		Mode:               "chunked",
 		ZeroRLE:            anyZeroRLE,
 		ReusedDict:         anyReusedDict,

@@ -47,6 +47,7 @@ func cmdCompress(args []string) int {
 	output := fs.String("o", "", "Output .nnc path")
 	outputLong := fs.String("output", "", "Output .nnc path")
 	bitOrder := fs.String("bit-order", "msb", "Bit order: msb or lsb")
+	anchor := fs.String("anchor", "auto", "Interval anchor bit: auto, ones, or zeros")
 	minPair := fs.Int("min-pair-count", 3, "Minimum non-overlapping pair frequency")
 	maxMerges := fs.Int("max-merges", -1, "Maximum merge iterations (-1 unlimited)")
 	chunkSize := fs.Int("chunk-size", nnc.DefaultChunkSize, "Chunk size in bytes (0 disables)")
@@ -56,7 +57,7 @@ func cmdCompress(args []string) int {
 	stats := fs.Bool("stats", false, "Print stage metrics")
 
 	ordered := reorderFlagsFirst(args, map[string]bool{
-		"o": true, "output": true, "bit-order": true,
+		"o": true, "output": true, "bit-order": true, "anchor": true,
 		"min-pair-count": true, "max-merges": true, "chunk-size": true,
 	})
 	if err := fs.Parse(ordered); err != nil {
@@ -76,8 +77,15 @@ func cmdCompress(args []string) int {
 		outPath = inPath + ".nnc"
 	}
 
+	anchorMode, err := nnc.ValidateAnchorMode(nnc.AnchorMode(strings.ToLower(strings.TrimSpace(*anchor))))
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+		return 2
+	}
+
 	opts := nnc.CompressOptions{
 		BitOrder:           nnc.BitOrder(*bitOrder),
+		Anchor:             anchorMode,
 		MinPairCount:       *minPair,
 		MaxMerges:          *maxMerges,
 		DisableRawFallback: *noRaw,
@@ -106,8 +114,8 @@ func cmdCompress(args []string) int {
 		fmt.Printf("Input:           %s (%d bytes)\n", inPath, metrics.InputBytes)
 		fmt.Printf("Output:          %s (%d bytes)\n", outPath, metrics.CompressedBytes)
 		fmt.Printf("Ratio / Saved:   %.4f (%+.2f%%)\n", metrics.Ratio, savings)
-		fmt.Printf("Mode / BitOrder: %s / %s (chunks=%d, zero_rle=%v, entropy=%s)\n",
-			metrics.Mode, metrics.BitOrder, metrics.ChunkCount, metrics.ZeroRLE, metrics.EntropyCoding)
+		fmt.Printf("Mode / BitOrder: %s / %s (anchor=%s, chunks=%d, zero_rle=%v, entropy=%s)\n",
+			metrics.Mode, metrics.BitOrder, metrics.Anchor, metrics.ChunkCount, metrics.ZeroRLE, metrics.EntropyCoding)
 		fmt.Printf("1s count:        %d\n", metrics.OnesCount)
 		fmt.Printf("Intervals:       %d (unique=%d)\n", metrics.IntervalCount, metrics.UniqueIntervals)
 		fmt.Printf("Dictionary:      %d pairs\n", metrics.DictionarySize)
@@ -181,8 +189,8 @@ func cmdInspect(args []string) int {
 	}
 	fmt.Printf("File:                %s\n", inPath)
 	fmt.Printf("Bit order:           %s (flags=0x%02x)\n", report.BitOrder, report.Flags)
-	fmt.Printf("Mode / Entropy:      %s / %s (chunks=%d, zero_rle=%v)\n",
-		report.Mode, report.EntropyCoding, report.ChunkCount, report.ZeroRLE)
+	fmt.Printf("Mode / Entropy:      %s / %s (anchor=%s, chunks=%d, zero_rle=%v)\n",
+		report.Mode, report.EntropyCoding, report.Anchor, report.ChunkCount, report.ZeroRLE)
 	fmt.Printf("Compressed size:     %d bytes\n", report.CompressedBytes)
 	fmt.Printf("Reconstructed size:  %d bytes\n", report.ReconstructedBytes)
 	fmt.Printf("Ratio / Saved:       %.4f (%+.2f%%)\n", report.Ratio, savings)
@@ -205,8 +213,8 @@ func cmdInspect(args []string) int {
 	if *dumpChunks && len(report.Chunks) > 0 {
 		fmt.Printf("\nChunks (%d):\n", len(report.Chunks))
 		for _, ch := range report.Chunks {
-			fmt.Printf("  chunk[%d]: %dB -> %dB mode=%s rle=%v reuse=%v entropy=%s 1s=%d U/D/L=%d/%d/%d\n",
-				ch.Index, ch.ReconstructedBytes, ch.CompressedBytes, ch.Mode, ch.ZeroRLE, ch.ReusedDict,
+			fmt.Printf("  chunk[%d]: %dB -> %dB mode=%s anchor=%s rle=%v reuse=%v entropy=%s 1s=%d U/D/L=%d/%d/%d\n",
+				ch.Index, ch.ReconstructedBytes, ch.CompressedBytes, ch.Mode, ch.Anchor, ch.ZeroRLE, ch.ReusedDict,
 				ch.EntropyCoding, ch.OnesCount, ch.UniqueIntervals, ch.DictionarySize, ch.TokenStreamLength)
 		}
 	}
@@ -221,13 +229,14 @@ func cmdBenchmark(args []string) int {
 	fs := flag.NewFlagSet("benchmark", flag.ContinueOnError)
 	synthetic := fs.Bool("synthetic", false, "Include built-in synthetic datasets")
 	bitOrdersRaw := fs.String("bit-orders", "msb", "Comma-separated bit orders (msb,lsb)")
+	anchorsRaw := fs.String("anchors", "auto", "Comma-separated anchor modes (auto,ones,zeros)")
 	minPairsRaw := fs.String("min-pair-counts", "3", "Comma-separated min-pair-count values")
 	maxMerges := fs.Int("max-merges", -1, "Maximum merge iterations (-1 unlimited)")
 	chunkSize := fs.Int("chunk-size", nnc.DefaultChunkSize, "Chunk size in bytes (0 disables)")
 	asJSON := fs.Bool("json", false, "Emit JSON output")
 
 	ordered := reorderFlagsFirst(args, map[string]bool{
-		"bit-orders": true, "min-pair-counts": true, "max-merges": true, "chunk-size": true,
+		"bit-orders": true, "anchors": true, "min-pair-counts": true, "max-merges": true, "chunk-size": true,
 	})
 	if err := fs.Parse(ordered); err != nil {
 		return 2
@@ -248,6 +257,24 @@ func cmdBenchmark(args []string) int {
 	}
 	if len(bitOrders) == 0 {
 		fmt.Fprintln(os.Stderr, "Error: at least one bit order is required")
+		return 2
+	}
+
+	var anchors []nnc.AnchorMode
+	for _, part := range strings.Split(*anchorsRaw, ",") {
+		p := strings.TrimSpace(strings.ToLower(part))
+		if p == "" {
+			continue
+		}
+		valid, err := nnc.ValidateAnchorMode(nnc.AnchorMode(p))
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+			return 2
+		}
+		anchors = append(anchors, valid)
+	}
+	if len(anchors) == 0 {
+		fmt.Fprintln(os.Stderr, "Error: at least one anchor mode is required")
 		return 2
 	}
 
@@ -286,7 +313,7 @@ func cmdBenchmark(args []string) int {
 		MaxMerges: *maxMerges,
 		ChunkSize: *chunkSize,
 	}
-	results, err := nnc.RunBenchmarks(datasets, bitOrders, minPairCounts, opts)
+	results, err := nnc.RunBenchmarks(datasets, bitOrders, anchors, minPairCounts, opts)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
 		return 1

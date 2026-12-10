@@ -10,25 +10,32 @@ from .bitstream import (
 )
 from .codec import (
     DEFAULT_CHUNK_SIZE,
+    FLAG_ZERO_ANCHOR,
+    AnchorMode,
     ChunkSummary,
     CompressionMetrics,
     InspectReport,
     NNCFormatError,
+    choose_anchor,
     compress_bytes,
     compress_bytes_with_stats,
     compress_file,
     decompress_bytes,
     decompress_file,
     inspect_nnc,
+    validate_anchor_mode,
 )
 
 __all__ = [
+    "AnchorMode",
     "BitOrder",
     "ChunkSummary",
     "CompressionMetrics",
     "DEFAULT_CHUNK_SIZE",
+    "FLAG_ZERO_ANCHOR",
     "InspectReport",
     "NNCFormatError",
+    "choose_anchor",
     "compress_bytes",
     "compress_bytes_with_stats",
     "compress_file",
@@ -40,4 +47,5 @@ __all__ = [
     "extract_ones_and_intervals",
     "inspect_nnc",
     "reconstruct_bytes",
+    "validate_anchor_mode",
 ]

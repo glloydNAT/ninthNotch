@@ -17,9 +17,11 @@ type BenchmarkDatasetEntry struct {
 
 // BenchmarkResult captures metrics and stage timings for one benchmark run.
 type BenchmarkResult struct {
-	Dataset           string   `json:"dataset"`
-	BitOrder          BitOrder `json:"bit_order"`
-	Mode              string   `json:"mode"`
+	Dataset           string     `json:"dataset"`
+	BitOrder          BitOrder   `json:"bit_order"`
+	AnchorMode        AnchorMode `json:"anchor_mode"`
+	Anchor            string     `json:"anchor"`
+	Mode              string     `json:"mode"`
 	ZeroRLE           bool     `json:"zero_rle"`
 	EntropyCoding     string   `json:"entropy_coding"`
 	ChunkCount        int      `json:"chunk_count"`
@@ -59,6 +61,9 @@ func GenerateSyntheticDatasets() []BenchmarkDatasetEntry {
 	sparseUnit := append(make([]byte, 31), 0x01)
 	sparseBuf := bytes.Repeat(sparseUnit, 128)
 
+	sparseZerosUnit := append(bytes.Repeat([]byte{0xFF}, 31), 0xFE)
+	sparseZerosBuf := bytes.Repeat(sparseZerosUnit, 128)
+
 	allOnes := bytes.Repeat([]byte{0xFF}, 4096)
 
 	rng := rand.New(rand.NewSource(42))
@@ -69,6 +74,7 @@ func GenerateSyntheticDatasets() []BenchmarkDatasetEntry {
 		{Name: "all_zeros", Data: make([]byte, 4096)},
 		{Name: "all_ones", Data: allOnes},
 		{Name: "sparse_ones", Data: sparseBuf},
+		{Name: "sparse_zeros", Data: sparseZerosBuf},
 		{Name: "repetitive_text", Data: repBuf},
 		{Name: "structured_binary", Data: structBuf.Bytes()},
 		{Name: "pseudo_random", Data: pseudoRandom},
@@ -97,6 +103,8 @@ func BenchmarkDataset(name string, data []byte, opts CompressOptions) (Benchmark
 	return BenchmarkResult{
 		Dataset:           name,
 		BitOrder:          metrics.BitOrder,
+		AnchorMode:        opts.Anchor,
+		Anchor:            metrics.Anchor,
 		Mode:              metrics.Mode,
 		ZeroRLE:           metrics.ZeroRLE,
 		EntropyCoding:     metrics.EntropyCoding,
@@ -121,25 +129,32 @@ func BenchmarkDataset(name string, data []byte, opts CompressOptions) (Benchmark
 	}, nil
 }
 
-// RunBenchmarks sweeps datasets, bitOrders, and minPairCounts.
+// RunBenchmarks sweeps datasets, bitOrders, anchors, and minPairCounts.
 func RunBenchmarks(
 	datasets []BenchmarkDatasetEntry,
 	bitOrders []BitOrder,
+	anchors []AnchorMode,
 	minPairCounts []int,
 	baseOpts CompressOptions,
 ) ([]BenchmarkResult, error) {
-	results := make([]BenchmarkResult, 0, len(datasets)*len(bitOrders)*len(minPairCounts))
+	if len(anchors) == 0 {
+		anchors = []AnchorMode{AnchorAuto}
+	}
+	results := make([]BenchmarkResult, 0, len(datasets)*len(bitOrders)*len(anchors)*len(minPairCounts))
 	for _, ds := range datasets {
 		for _, order := range bitOrders {
-			for _, minCnt := range minPairCounts {
-				opts := baseOpts
-				opts.BitOrder = order
-				opts.MinPairCount = minCnt
-				res, err := BenchmarkDataset(ds.Name, ds.Data, opts)
-				if err != nil {
-					return nil, err
+			for _, anchor := range anchors {
+				for _, minCnt := range minPairCounts {
+					opts := baseOpts
+					opts.BitOrder = order
+					opts.Anchor = anchor
+					opts.MinPairCount = minCnt
+					res, err := BenchmarkDataset(ds.Name, ds.Data, opts)
+					if err != nil {
+						return nil, err
+					}
+					results = append(results, res)
 				}
-				results = append(results, res)
 			}
 		}
 	}
@@ -149,7 +164,7 @@ func RunBenchmarks(
 // FormatBenchmarkTable renders benchmark results as an aligned ASCII table.
 func FormatBenchmarkTable(results []BenchmarkResult) string {
 	headers := []string{
-		"Dataset", "Order", "Mode", "Chunks", "MinCnt", "InBytes", "OutBytes",
+		"Dataset", "Order", "Anchor", "Mode", "Chunks", "MinCnt", "InBytes", "OutBytes",
 		"Ratio", "Saved", "1s", "U/D/L(W)", "Ext(ms)", "Tok(ms)", "Ser(ms)", "Dec(ms)", "OK",
 	}
 	rows := make([][]string, 0, len(results)+1)
@@ -167,6 +182,12 @@ func FormatBenchmarkTable(results []BenchmarkResult) string {
 				modeTag = "rle+" + r.EntropyCoding
 			}
 		}
+		anchorTag := r.Anchor
+		if r.AnchorMode == AnchorAuto {
+			anchorTag = "auto:" + r.Anchor
+		} else if r.AnchorMode != "" && string(r.AnchorMode) != r.Anchor {
+			anchorTag = string(r.AnchorMode) + ":" + r.Anchor
+		}
 		okStr := "NO"
 		if r.RoundtripOK {
 			okStr = "yes"
@@ -174,6 +195,7 @@ func FormatBenchmarkTable(results []BenchmarkResult) string {
 		rows = append(rows, []string{
 			r.Dataset,
 			string(r.BitOrder),
+			anchorTag,
 			modeTag,
 			fmt.Sprintf("%d", r.ChunkCount),
 			fmt.Sprintf("%d", r.MinPairCount),
@@ -205,7 +227,7 @@ func FormatBenchmarkTable(results []BenchmarkResult) string {
 		cells := make([]string, len(row))
 		for col, cell := range row {
 			pad := widths[col] - len(cell)
-			if col <= 2 {
+			if col <= 3 {
 				cells[col] = cell + strings.Repeat(" ", pad)
 			} else {
 				cells[col] = strings.Repeat(" ", pad) + cell

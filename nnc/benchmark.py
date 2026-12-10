@@ -8,7 +8,13 @@ from dataclasses import asdict, dataclass
 from typing import Sequence
 
 from .bitstream import BitOrder, validate_bit_order
-from .codec import DEFAULT_CHUNK_SIZE, compress_bytes_with_stats, decompress_bytes
+from .codec import (
+    DEFAULT_CHUNK_SIZE,
+    AnchorMode,
+    compress_bytes_with_stats,
+    decompress_bytes,
+    validate_anchor_mode,
+)
 
 
 @dataclass(frozen=True)
@@ -17,6 +23,8 @@ class BenchmarkResult:
 
     dataset: str
     bit_order: BitOrder
+    anchor_mode: AnchorMode
+    anchor: str
     mode: str
     zero_rle: bool
     entropy_coding: str
@@ -58,6 +66,7 @@ def generate_synthetic_datasets() -> dict[str, bytes]:
         structured_record.extend(b"\x00\x00\x00\x00\x10\x20\x00\x00\xFF\x00")
 
     sparse_pattern = (b"\x00" * 31 + b"\x01") * 128
+    sparse_zeros_pattern = (b"\xff" * 31 + b"\xfe") * 128
 
     rng = random.Random(42)
     pseudo_random = rng.randbytes(2048)
@@ -66,6 +75,7 @@ def generate_synthetic_datasets() -> dict[str, bytes]:
         "all_zeros": b"\x00" * 4096,
         "all_ones": b"\xff" * 4096,
         "sparse_ones": sparse_pattern,
+        "sparse_zeros": sparse_zeros_pattern,
         "repetitive_text": repetitive_text,
         "structured_binary": bytes(structured_record),
         "pseudo_random": pseudo_random,
@@ -77,15 +87,18 @@ def benchmark_dataset(
     data: bytes,
     *,
     bit_order: BitOrder = "msb",
+    anchor: AnchorMode = "auto",
     min_pair_count: int = 3,
     max_merges: int | None = None,
     chunk_size: int | None = DEFAULT_CHUNK_SIZE,
 ) -> BenchmarkResult:
     """Compress and decompress `data`, recording ratios, counts, and stage timings."""
     order = validate_bit_order(bit_order)
+    anchor_mode = validate_anchor_mode(anchor)
     payload, metrics = compress_bytes_with_stats(
         data,
         bit_order=order,
+        anchor=anchor_mode,
         min_pair_count=min_pair_count,
         max_merges=max_merges,
         chunk_size=chunk_size,
@@ -100,6 +113,8 @@ def benchmark_dataset(
     return BenchmarkResult(
         dataset=name,
         bit_order=order,
+        anchor_mode=anchor_mode,
+        anchor=metrics.anchor,
         mode=metrics.mode,
         zero_rle=metrics.zero_rle,
         entropy_coding=metrics.entropy_coding,
@@ -128,25 +143,28 @@ def run_benchmarks(
     datasets: Sequence[tuple[str, bytes]],
     *,
     bit_orders: Sequence[BitOrder] = ("msb",),
+    anchors: Sequence[AnchorMode] = ("auto",),
     min_pair_counts: Sequence[int] = (3,),
     max_merges: int | None = None,
     chunk_size: int | None = DEFAULT_CHUNK_SIZE,
 ) -> list[BenchmarkResult]:
-    """Run benchmarks across every `(dataset, bit_order, min_pair_count)` combination."""
+    """Run benchmarks across every `(dataset, bit_order, anchor, min_pair_count)` combination."""
     results: list[BenchmarkResult] = []
     for name, data in datasets:
         for order in bit_orders:
-            for min_cnt in min_pair_counts:
-                results.append(
-                    benchmark_dataset(
-                        name,
-                        data,
-                        bit_order=order,
-                        min_pair_count=min_cnt,
-                        max_merges=max_merges,
-                        chunk_size=chunk_size,
+            for anchor_mode in anchors:
+                for min_cnt in min_pair_counts:
+                    results.append(
+                        benchmark_dataset(
+                            name,
+                            data,
+                            bit_order=order,
+                            anchor=anchor_mode,
+                            min_pair_count=min_cnt,
+                            max_merges=max_merges,
+                            chunk_size=chunk_size,
+                        )
                     )
-                )
     return results
 
 
@@ -155,6 +173,7 @@ def format_benchmark_table(results: Sequence[BenchmarkResult]) -> str:
     headers = (
         "Dataset",
         "Order",
+        "Anchor",
         "Mode",
         "Chunks",
         "MinCnt",
@@ -179,10 +198,16 @@ def format_benchmark_table(results: Sequence[BenchmarkResult]) -> str:
             if r.mode == "chunked"
             else ("rle+" if r.zero_rle else "") + r.entropy_coding
         )
+        anchor_tag = (
+            f"auto:{r.anchor}"
+            if r.anchor_mode == "auto"
+            else (r.anchor if r.anchor == r.anchor_mode else f"{r.anchor_mode}:{r.anchor}")
+        )
         rows.append(
             (
                 r.dataset,
                 r.bit_order,
+                anchor_tag,
                 mode_tag,
                 str(r.chunk_count),
                 str(r.min_pair_count),
@@ -201,7 +226,7 @@ def format_benchmark_table(results: Sequence[BenchmarkResult]) -> str:
         )
 
     widths = [max(len(row[col]) for row in rows) for col in range(len(headers))]
-    left_aligned = {0, 1, 2}
+    left_aligned = {0, 1, 2, 3}
 
     lines: list[str] = []
     for row_idx, row in enumerate(rows):

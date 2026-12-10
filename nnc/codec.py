@@ -32,7 +32,8 @@ FLAG_HUFFMAN = 0x04
 FLAG_ZERO_RLE = 0x08
 FLAG_CHUNKED = 0x10
 FLAG_REUSE_DICT = 0x20
-FLAG_RESERVED_MASK = 0xC0
+FLAG_ZERO_ANCHOR = 0x40
+FLAG_RESERVED_MASK = 0x80
 
 DEFAULT_CHUNK_SIZE = 32768
 _SUB_WINDOW_SIZE = 2048
@@ -40,6 +41,25 @@ _MIN_ADAPTIVE_CHUNK_SIZE = 4096
 
 EncodingMode = Literal["nnc", "raw", "chunked"]
 EntropyMode = Literal["fixed", "huffman", "raw", "mixed"]
+AnchorMode = Literal["auto", "ones", "zeros"]
+AnchorValue = Literal["ones", "zeros", "raw"]
+AnchorSummary = Literal["ones", "zeros", "raw", "mixed"]
+
+_INVERT_TABLE = bytes(range(255, -1, -1))
+
+
+def validate_anchor_mode(anchor: str) -> AnchorMode:
+    """Validate that `anchor` is 'auto', 'ones', or 'zeros'."""
+    if anchor not in ("auto", "ones", "zeros"):
+        raise ValueError(
+            f"Unsupported anchor mode {anchor!r}; expected 'auto', 'ones', or 'zeros'."
+        )
+    return anchor  # type: ignore[return-value]
+
+
+def _invert_bytes(data: bytes) -> bytes:
+    """Bitwise-invert every byte (`b ^ 0xFF`)."""
+    return data.translate(_INVERT_TABLE)
 
 
 class NNCFormatError(ValueError):
@@ -63,6 +83,7 @@ class ChunkSummary:
     token_stream_length: int
     bit_width: int
     reused_dict: bool = False
+    anchor: AnchorValue = "ones"
 
 
 @dataclass(frozen=True)
@@ -87,6 +108,7 @@ class CompressionMetrics:
     serialize_seconds: float
     chunk_count: int = 1
     chunk_size: int | None = None
+    anchor: AnchorSummary = "ones"
 
 
 @dataclass(frozen=True)
@@ -112,11 +134,13 @@ class InspectReport:
     chunk_count: int = 1
     chunks: list[ChunkSummary] | None = None
     reused_dict: bool = False
+    anchor: AnchorSummary = "ones"
 
 
 @dataclass(frozen=True)
 class _DictState:
     zero_rle: bool
+    zero_anchor: bool
     base_intervals: list[int]
     pair_dictionary: list[tuple[int, int]]
 
@@ -279,11 +303,14 @@ def _serialize_nnc_candidate(
     tok: TokenizationResult,
     *,
     zero_rle: bool,
+    zero_anchor: bool,
     use_huffman: bool | None,
 ) -> tuple[bytes, int, Literal["fixed", "huffman"]]:
     """Serialize a single NNC1 block, choosing fixed-width vs Huffman per `use_huffman`."""
-    base_flags = (FLAG_LSB if bit_order == "lsb" else 0) | (
-        FLAG_ZERO_RLE if zero_rle else 0
+    base_flags = (
+        (FLAG_LSB if bit_order == "lsb" else 0)
+        | (FLAG_ZERO_RLE if zero_rle else 0)
+        | (FLAG_ZERO_ANCHOR if zero_anchor else 0)
     )
     prefix = bytearray(MAGIC)
     prefix.append(base_flags)
@@ -310,10 +337,14 @@ def _serialize_reused_dict_block(
     vocab_size: int,
     *,
     zero_rle: bool,
+    zero_anchor: bool,
     use_huffman: bool | None,
 ) -> tuple[bytes, int, Literal["fixed", "huffman"]]:
-    base_flags = FLAG_REUSE_DICT | (FLAG_LSB if bit_order == "lsb" else 0) | (
-        FLAG_ZERO_RLE if zero_rle else 0
+    base_flags = (
+        FLAG_REUSE_DICT
+        | (FLAG_LSB if bit_order == "lsb" else 0)
+        | (FLAG_ZERO_RLE if zero_rle else 0)
+        | (FLAG_ZERO_ANCHOR if zero_anchor else 0)
     )
     prefix = bytearray(MAGIC)
     prefix.append(base_flags)
@@ -406,13 +437,41 @@ def _make_raw_fallback(
         serialize_seconds=serialize_sec,
         chunk_count=1,
         chunk_size=None,
+        anchor="raw",
     )
+
+
+def choose_anchor(
+    ones_count: int,
+    total_bits: int,
+    anchor: AnchorMode,
+    prev_dict: _DictState | None = None,
+) -> bool:
+    """
+    Decide whether to use 0-anchor (`True`) or 1-anchor (`False`).
+
+    In `"auto"` mode without a prior chunk dictionary, picks whichever bit is the
+    minority (`ones_count > total_bits // 2`). When `prev_dict` is present,
+    preserves `prev_dict.zero_anchor` unless the opposite bit exceeds 60% to
+    avoid dictionary-reuse thrashing on near-50/50 chunks.
+    """
+    if anchor == "ones":
+        return False
+    if anchor == "zeros":
+        return True
+    if prev_dict is None:
+        return ones_count > (total_bits // 2)
+    if prev_dict.zero_anchor:
+        zeros_count = total_bits - ones_count
+        return not (zeros_count * 10 > total_bits * 6)
+    return ones_count * 10 > total_bits * 6
 
 
 def _compress_block_with_optional_dict(
     data: bytes,
     *,
     bit_order: BitOrder,
+    anchor: AnchorMode,
     min_pair_count: int,
     max_merges: int | None,
     zero_rle: bool | None,
@@ -432,9 +491,23 @@ def _compress_block_with_optional_dict(
         return payload, metrics, prev_dict
 
     t0 = time.perf_counter()
-    ones_count, raw_intervals = extract_ones_and_intervals(data, bit_order=bit_order)
+    if anchor == "auto":
+        orig_ones = count_ones(data)
+        zero_anchor = choose_anchor(orig_ones, input_len * 8, anchor, prev_dict)
+        working_data = _invert_bytes(data) if zero_anchor else data
+        anchor_ones, raw_intervals = extract_ones_and_intervals(
+            working_data, bit_order=bit_order
+        )
+    else:
+        zero_anchor = anchor == "zeros"
+        working_data = _invert_bytes(data) if zero_anchor else data
+        anchor_ones, raw_intervals = extract_ones_and_intervals(
+            working_data, bit_order=bit_order
+        )
+        orig_ones = (input_len * 8 - anchor_ones) if zero_anchor else anchor_ones
     t1 = time.perf_counter()
     extract_sec = t1 - t0
+    anchor_tag: AnchorValue = "zeros" if zero_anchor else "ones"
 
     use_rle = _should_use_zero_rle(raw_intervals) if zero_rle is None else zero_rle
 
@@ -446,7 +519,11 @@ def _compress_block_with_optional_dict(
     reuse_bit_width = 1
     reuse_entropy: Literal["fixed", "huffman"] = "fixed"
 
-    if prev_dict is not None and use_rle == prev_dict.zero_rle:
+    if (
+        prev_dict is not None
+        and use_rle == prev_dict.zero_rle
+        and zero_anchor == prev_dict.zero_anchor
+    ):
         reused_tokens = apply_pair_dictionary(
             seq, prev_dict.base_intervals, prev_dict.pair_dictionary
         )
@@ -455,10 +532,11 @@ def _compress_block_with_optional_dict(
             vocab_size = len(prev_dict.base_intervals) + len(prev_dict.pair_dictionary)
             reuse_payload, reuse_bit_width, reuse_entropy = _serialize_reused_dict_block(
                 bit_order,
-                ones_count,
+                anchor_ones,
                 reused_tokens,
                 vocab_size,
                 zero_rle=use_rle,
+                zero_anchor=zero_anchor,
                 use_huffman=use_huffman,
             )
             if len(reuse_payload) <= 128 or reuse_tok_len * 4 <= len(seq):
@@ -467,8 +545,8 @@ def _compress_block_with_optional_dict(
                     raw_p, raw_m = _make_raw_fallback(
                         data,
                         bit_order,
-                        ones_count,
-                        len(raw_intervals),
+                        orig_ones,
+                        orig_ones + 1,
                         extract_sec,
                         t_done - tt0,
                     )
@@ -481,7 +559,7 @@ def _compress_block_with_optional_dict(
                     mode="nnc",
                     zero_rle=use_rle,
                     entropy_coding=reuse_entropy,
-                    ones_count=ones_count,
+                    ones_count=orig_ones,
                     interval_count=len(raw_intervals),
                     unique_intervals=0,
                     dictionary_size=0,
@@ -492,6 +570,7 @@ def _compress_block_with_optional_dict(
                     serialize_seconds=0.0,
                     chunk_count=1,
                     chunk_size=None,
+                    anchor=anchor_tag,
                 ), prev_dict
 
     tok = tokenize_intervals(
@@ -504,9 +583,10 @@ def _compress_block_with_optional_dict(
     ts0 = time.perf_counter()
     payload, bit_width, entropy_mode = _serialize_nnc_candidate(
         bit_order,
-        ones_count,
+        anchor_ones,
         tok,
         zero_rle=use_rle,
+        zero_anchor=zero_anchor,
         use_huffman=use_huffman,
     )
     ts1 = time.perf_counter()
@@ -514,7 +594,7 @@ def _compress_block_with_optional_dict(
     if reuse_payload is not None and len(reuse_payload) <= len(payload):
         if allow_raw_fallback and len(reuse_payload) >= 5 + input_len:
             raw_p, raw_m = _make_raw_fallback(
-                data, bit_order, ones_count, len(raw_intervals), extract_sec, tt1 - tt0
+                data, bit_order, orig_ones, orig_ones + 1, extract_sec, tt1 - tt0
             )
             return raw_p, raw_m, prev_dict
         return reuse_payload, CompressionMetrics(
@@ -525,7 +605,7 @@ def _compress_block_with_optional_dict(
             mode="nnc",
             zero_rle=use_rle,
             entropy_coding=reuse_entropy,
-            ones_count=ones_count,
+            ones_count=orig_ones,
             interval_count=len(raw_intervals),
             unique_intervals=0,
             dictionary_size=0,
@@ -536,16 +616,18 @@ def _compress_block_with_optional_dict(
             serialize_seconds=ts1 - ts0,
             chunk_count=1,
             chunk_size=None,
+            anchor=anchor_tag,
         ), prev_dict
 
     if allow_raw_fallback and len(payload) >= 5 + input_len:
         raw_p, raw_m = _make_raw_fallback(
-            data, bit_order, ones_count, len(raw_intervals), extract_sec, tt1 - tt0
+            data, bit_order, orig_ones, orig_ones + 1, extract_sec, tt1 - tt0
         )
         return raw_p, raw_m, prev_dict
 
     new_dict = _DictState(
         zero_rle=use_rle,
+        zero_anchor=zero_anchor,
         base_intervals=tok.base_intervals,
         pair_dictionary=tok.pair_dictionary,
     )
@@ -558,7 +640,7 @@ def _compress_block_with_optional_dict(
         mode="nnc",
         zero_rle=use_rle,
         entropy_coding=entropy_mode,
-        ones_count=ones_count,
+        ones_count=orig_ones,
         interval_count=len(raw_intervals),
         unique_intervals=len(tok.base_intervals),
         dictionary_size=len(tok.pair_dictionary),
@@ -569,8 +651,26 @@ def _compress_block_with_optional_dict(
         serialize_seconds=ts1 - ts0,
         chunk_count=1,
         chunk_size=None,
+        anchor=anchor_tag,
     )
     return payload, metrics, new_dict
+
+
+def _classify_sub_window(
+    win: bytes,
+    allow_raw_fallback: bool,
+) -> Literal["raw", "ones", "zeros", "neutral"]:
+    if allow_raw_fallback and _is_likely_incompressible(win):
+        return "raw"
+    total_bits = len(win) * 8
+    if total_bits == 0:
+        return "neutral"
+    ones = count_ones(win)
+    if ones * 100 <= total_bits * 35:
+        return "ones"
+    if ones * 100 >= total_bits * 65:
+        return "zeros"
+    return "neutral"
 
 
 def _next_adaptive_chunk_end(
@@ -578,20 +678,34 @@ def _next_adaptive_chunk_end(
     offset: int,
     max_chunk_size: int,
     allow_raw_fallback: bool,
+    anchor: AnchorMode,
 ) -> int:
     limit = min(offset + max_chunk_size, len(data))
-    if (
-        not allow_raw_fallback
-        or max_chunk_size < _MIN_ADAPTIVE_CHUNK_SIZE
-        or limit - offset <= _SUB_WINDOW_SIZE
-    ):
+    adaptive = (
+        allow_raw_fallback or anchor == "auto"
+    ) and max_chunk_size >= _MIN_ADAPTIVE_CHUNK_SIZE
+    if not adaptive or limit - offset <= _SUB_WINDOW_SIZE:
         return limit
 
-    first_incomp = _is_likely_incompressible(data[offset : offset + _SUB_WINDOW_SIZE])
+    first_cls = _classify_sub_window(
+        data[offset : offset + _SUB_WINDOW_SIZE], allow_raw_fallback
+    )
+    first_is_raw = first_cls == "raw"
+    active_bias: Literal["ones", "zeros"] | None = (
+        first_cls if first_cls in ("ones", "zeros") else None
+    )
     for pos in range(offset + _SUB_WINDOW_SIZE, limit, _SUB_WINDOW_SIZE):
         win_end = min(pos + _SUB_WINDOW_SIZE, limit)
-        if win_end - pos >= 256 and _is_likely_incompressible(data[pos:win_end]) != first_incomp:
+        if win_end - pos < 256:
+            continue
+        cls = _classify_sub_window(data[pos:win_end], allow_raw_fallback)
+        if (cls == "raw") != first_is_raw:
             return pos
+        if anchor == "auto" and cls in ("ones", "zeros"):
+            if active_bias is None:
+                active_bias = cls
+            elif cls != active_bias:
+                return pos
     return limit
 
 
@@ -600,30 +714,51 @@ def _read_adaptive_chunk_from_stream(
     carry: bytes,
     max_chunk_size: int,
     allow_raw_fallback: bool,
+    anchor: AnchorMode,
 ) -> tuple[bytes, bytes]:
-    adaptive = allow_raw_fallback and max_chunk_size >= _MIN_ADAPTIVE_CHUNK_SIZE
+    adaptive = (
+        allow_raw_fallback or anchor == "auto"
+    ) and max_chunk_size >= _MIN_ADAPTIVE_CHUNK_SIZE
     if not adaptive:
         return in_f.read(max_chunk_size), b""
 
     buf = bytearray()
-    first_incomp: bool | None = None
+    has_first = False
+    first_is_raw = False
+    active_bias: Literal["ones", "zeros"] | None = None
+
+    def consume_window(win: bytes) -> bool:
+        nonlocal has_first, first_is_raw, active_bias
+        cls = _classify_sub_window(win, allow_raw_fallback)
+        if not has_first:
+            has_first = True
+            first_is_raw = cls == "raw"
+            if cls in ("ones", "zeros"):
+                active_bias = cls
+            buf.extend(win)
+            return False
+        if len(win) >= 256:
+            if (cls == "raw") != first_is_raw:
+                return True
+            if anchor == "auto" and cls in ("ones", "zeros"):
+                if active_bias is None:
+                    active_bias = cls
+                elif cls != active_bias:
+                    return True
+        buf.extend(win)
+        return False
 
     if carry:
-        first_incomp = _is_likely_incompressible(carry)
-        buf.extend(carry)
+        if consume_window(carry):
+            return b"", carry
 
     while len(buf) < max_chunk_size:
         to_read = min(_SUB_WINDOW_SIZE, max_chunk_size - len(buf))
         win = in_f.read(to_read)
         if not win:
             break
-        if first_incomp is None:
-            first_incomp = _is_likely_incompressible(win)
-            buf.extend(win)
-        elif len(win) >= 256 and _is_likely_incompressible(win) != first_incomp:
+        if consume_window(win):
             return bytes(buf), win
-        else:
-            buf.extend(win)
 
     return bytes(buf), b""
 
@@ -635,6 +770,7 @@ def _parse_single_block_payload(
     BitOrder,
     int,
     Literal["nnc", "raw"],
+    bool,
     bool,
     bool,
     Literal["fixed", "huffman", "raw"],
@@ -658,7 +794,7 @@ def _parse_single_block_payload(
     bit_order: BitOrder = "lsb" if (flags & FLAG_LSB) else "msb"
 
     if flags & FLAG_RAW:
-        if flags & (FLAG_HUFFMAN | FLAG_ZERO_RLE | FLAG_REUSE_DICT):
+        if flags & (FLAG_HUFFMAN | FLAG_ZERO_RLE | FLAG_REUSE_DICT | FLAG_ZERO_ANCHOR):
             raise NNCFormatError(
                 f"Invalid raw container flags=0x{flags:02x}: compression flags cannot be set with raw fallback."
             )
@@ -667,6 +803,7 @@ def _parse_single_block_payload(
             bit_order,
             flags,
             "raw",
+            False,
             False,
             False,
             "raw",
@@ -680,6 +817,7 @@ def _parse_single_block_payload(
     zero_rle = bool(flags & FLAG_ZERO_RLE)
     use_huffman = bool(flags & FLAG_HUFFMAN)
     reused_dict = bool(flags & FLAG_REUSE_DICT)
+    zero_anchor = bool(flags & FLAG_ZERO_ANCHOR)
     entropy_mode: Literal["fixed", "huffman"] = "huffman" if use_huffman else "fixed"
 
     buf = memoryview(payload)
@@ -715,6 +853,7 @@ def _parse_single_block_payload(
             pair_dictionary.append((left, right))
         next_dict = _DictState(
             zero_rle=zero_rle,
+            zero_anchor=zero_anchor,
             base_intervals=base_intervals,
             pair_dictionary=pair_dictionary,
         )
@@ -746,6 +885,7 @@ def _parse_single_block_payload(
         flags,
         "nnc",
         zero_rle,
+        zero_anchor,
         reused_dict,
         entropy_mode,
         ones_count,
@@ -766,6 +906,7 @@ def _decompress_single_block(
         _,
         mode,
         zero_rle,
+        zero_anchor,
         _,
         _,
         ones_count,
@@ -787,7 +928,10 @@ def _decompress_single_block(
             tok.base_intervals,
         )
         intervals = decode_zero_rle(seq) if zero_rle else seq
-        return reconstruct_bytes(ones_count, intervals, bit_order=bit_order), next_dict
+        out = reconstruct_bytes(ones_count, intervals, bit_order=bit_order)
+        if zero_anchor:
+            out = _invert_bytes(out)
+        return out, next_dict
     except ValueError as exc:
         raise NNCFormatError(str(exc)) from exc
 
@@ -805,6 +949,10 @@ def _aggregate_chunk_metrics(
     entropy_modes = {m.entropy_coding for m in chunk_metrics}
     entropy: EntropyMode = (
         next(iter(entropy_modes)) if len(entropy_modes) == 1 else "mixed"
+    )
+    anchor_modes = {m.anchor for m in chunk_metrics}
+    anchor_summary: AnchorSummary = (
+        next(iter(anchor_modes)) if len(anchor_modes) == 1 else "mixed"  # type: ignore[assignment]
     )
     return CompressionMetrics(
         input_bytes=input_bytes,
@@ -826,6 +974,7 @@ def _aggregate_chunk_metrics(
         + overhead_serialize_seconds,
         chunk_count=len(chunk_metrics),
         chunk_size=chunk_size,
+        anchor=anchor_summary,
     )
 
 
@@ -833,6 +982,7 @@ def compress_bytes_with_stats(
     data: bytes,
     *,
     bit_order: BitOrder = "msb",
+    anchor: AnchorMode = "auto",
     min_pair_count: int = 3,
     max_merges: int | None = None,
     zero_rle: bool | None = None,
@@ -842,12 +992,14 @@ def compress_bytes_with_stats(
 ) -> tuple[bytes, CompressionMetrics]:
     """Compress raw bytes through all 4 NNC stages, chunking when needed."""
     order = validate_bit_order(bit_order)
+    anchor_mode = validate_anchor_mode(anchor)
     eff_chunk_size = _validate_chunk_size(chunk_size)
 
     if eff_chunk_size is None:
         payload, metrics, _ = _compress_block_with_optional_dict(
             data,
             bit_order=order,
+            anchor=anchor_mode,
             min_pair_count=min_pair_count,
             max_merges=max_merges,
             zero_rle=zero_rle,
@@ -858,12 +1010,13 @@ def compress_bytes_with_stats(
         return payload, metrics
 
     first_end = _next_adaptive_chunk_end(
-        data, 0, eff_chunk_size, allow_raw_fallback
+        data, 0, eff_chunk_size, allow_raw_fallback, anchor_mode
     )
     if first_end == len(data):
         payload, metrics, _ = _compress_block_with_optional_dict(
             data,
             bit_order=order,
+            anchor=anchor_mode,
             min_pair_count=min_pair_count,
             max_merges=max_merges,
             zero_rle=zero_rle,
@@ -884,11 +1037,12 @@ def compress_bytes_with_stats(
     offset = 0
     while offset < len(data):
         end = _next_adaptive_chunk_end(
-            data, offset, eff_chunk_size, allow_raw_fallback
+            data, offset, eff_chunk_size, allow_raw_fallback, anchor_mode
         )
         chunk_payload, cm, prev_dict = _compress_block_with_optional_dict(
             data[offset:end],
             bit_order=order,
+            anchor=anchor_mode,
             min_pair_count=min_pair_count,
             max_merges=max_merges,
             zero_rle=zero_rle,
@@ -923,6 +1077,7 @@ def compress_bytes(
     data: bytes,
     *,
     bit_order: BitOrder = "msb",
+    anchor: AnchorMode = "auto",
     min_pair_count: int = 3,
     max_merges: int | None = None,
     zero_rle: bool | None = None,
@@ -934,6 +1089,7 @@ def compress_bytes(
     payload, _ = compress_bytes_with_stats(
         data,
         bit_order=bit_order,
+        anchor=anchor,
         min_pair_count=min_pair_count,
         max_merges=max_merges,
         zero_rle=zero_rle,
@@ -949,6 +1105,7 @@ def compress_file(
     output_path: Path,
     *,
     bit_order: BitOrder = "msb",
+    anchor: AnchorMode = "auto",
     min_pair_count: int = 3,
     max_merges: int | None = None,
     zero_rle: bool | None = None,
@@ -958,6 +1115,7 @@ def compress_file(
 ) -> CompressionMetrics:
     """Stream-compress `input_path` to `output_path` in bounded `O(chunk_size)` memory."""
     order = validate_bit_order(bit_order)
+    anchor_mode = validate_anchor_mode(anchor)
     eff_chunk_size = _validate_chunk_size(chunk_size)
 
     if eff_chunk_size is None:
@@ -965,6 +1123,7 @@ def compress_file(
         payload, metrics, _ = _compress_block_with_optional_dict(
             data,
             bit_order=order,
+            anchor=anchor_mode,
             min_pair_count=min_pair_count,
             max_merges=max_merges,
             zero_rle=zero_rle,
@@ -977,11 +1136,11 @@ def compress_file(
 
     with input_path.open("rb") as in_f:
         first_chunk, carry = _read_adaptive_chunk_from_stream(
-            in_f, b"", eff_chunk_size, allow_raw_fallback
+            in_f, b"", eff_chunk_size, allow_raw_fallback, anchor_mode
         )
         second_chunk, carry = (
             _read_adaptive_chunk_from_stream(
-                in_f, carry, eff_chunk_size, allow_raw_fallback
+                in_f, carry, eff_chunk_size, allow_raw_fallback, anchor_mode
             )
             if (carry or first_chunk)
             else (b"", b"")
@@ -991,6 +1150,7 @@ def compress_file(
             payload, metrics, _ = _compress_block_with_optional_dict(
                 first_chunk,
                 bit_order=order,
+                anchor=anchor_mode,
                 min_pair_count=min_pair_count,
                 max_merges=max_merges,
                 zero_rle=zero_rle,
@@ -1022,6 +1182,7 @@ def compress_file(
                 chunk_payload, cm, prev_dict = _compress_block_with_optional_dict(
                     pending,
                     bit_order=order,
+                    anchor=anchor_mode,
                     min_pair_count=min_pair_count,
                     max_merges=max_merges,
                     zero_rle=zero_rle,
@@ -1040,7 +1201,7 @@ def compress_file(
                 pending = next_chunk
                 if pending:
                     next_chunk, carry = _read_adaptive_chunk_from_stream(
-                        in_f, carry, eff_chunk_size, allow_raw_fallback
+                        in_f, carry, eff_chunk_size, allow_raw_fallback, anchor_mode
                     )
                 else:
                     next_chunk = b""
@@ -1065,7 +1226,9 @@ def _validate_outer_chunked_header(magic: bytes, flags: int) -> BitOrder:
         raise NNCFormatError(f"Invalid magic header {magic!r}; expected {MAGIC!r}.")
     if flags & FLAG_RESERVED_MASK:
         raise NNCFormatError(f"Unsupported reserved flag bits in flags=0x{flags:02x}.")
-    if flags & (FLAG_RAW | FLAG_HUFFMAN | FLAG_ZERO_RLE | FLAG_REUSE_DICT):
+    if flags & (
+        FLAG_RAW | FLAG_HUFFMAN | FLAG_ZERO_RLE | FLAG_REUSE_DICT | FLAG_ZERO_ANCHOR
+    ):
         raise NNCFormatError(
             f"Invalid chunked container flags=0x{flags:02x}: block flags cannot be set on outer chunked header."
         )
@@ -1179,6 +1342,7 @@ def _inspect_single_block(
         flags,
         mode,
         zero_rle,
+        zero_anchor,
         reused_dict,
         entropy_mode,
         ones_count,
@@ -1219,6 +1383,7 @@ def _inspect_single_block(
                 chunk_count=1,
                 chunks=None,
                 reused_dict=False,
+                anchor="raw",
             ),
             next_dict,
         )
@@ -1246,6 +1411,20 @@ def _inspect_single_block(
 
     reconstructed_bytes = total_bits // 8
     ratio = (compressed_bytes / reconstructed_bytes) if reconstructed_bytes else 0.0
+    orig_ones = (total_bits - ones_count) if zero_anchor else ones_count
+    anchor_tag: AnchorValue = "zeros" if zero_anchor else "ones"
+
+    out_intervals: list[int] | None = None
+    if include_intervals:
+        if zero_anchor:
+            reconstructed = _invert_bytes(
+                reconstruct_bytes(ones_count, intervals, bit_order=bit_order)
+            )
+            _, out_intervals = extract_ones_and_intervals(
+                reconstructed, bit_order=bit_order
+            )
+        else:
+            out_intervals = intervals
 
     return (
         InspectReport(
@@ -1254,7 +1433,7 @@ def _inspect_single_block(
             mode="nnc",
             zero_rle=zero_rle,
             entropy_coding=entropy_mode,
-            ones_count=ones_count,
+            ones_count=orig_ones,
             unique_intervals=0 if reused_dict else len(tok.base_intervals),
             dictionary_size=0 if reused_dict else len(tok.pair_dictionary),
             token_stream_length=len(tok.token_stream),
@@ -1264,10 +1443,11 @@ def _inspect_single_block(
             ratio=ratio,
             base_intervals=[] if reused_dict else tok.base_intervals,
             pair_dictionary=[] if reused_dict else tok.pair_dictionary,
-            intervals=intervals if include_intervals else None,
+            intervals=out_intervals,
             chunk_count=1,
             chunks=None,
             reused_dict=reused_dict,
+            anchor=anchor_tag,
         ),
         next_dict,
     )
@@ -1303,6 +1483,7 @@ def inspect_nnc(
     any_zero_rle = False
     any_reused = False
     entropy_modes: set[str] = set()
+    anchor_modes: set[str] = set()
     prev_dict: _DictState | None = None
 
     for idx, chunk_payload in enumerate(chunk_payloads):
@@ -1311,6 +1492,7 @@ def inspect_nnc(
         )
         assert sub.mode in ("nnc", "raw")
         assert sub.entropy_coding in ("fixed", "huffman", "raw")
+        assert sub.anchor in ("ones", "zeros", "raw")
         summaries.append(
             ChunkSummary(
                 index=idx,
@@ -1326,6 +1508,7 @@ def inspect_nnc(
                 token_stream_length=sub.token_stream_length,
                 bit_width=sub.bit_width,
                 reused_dict=sub.reused_dict,
+                anchor=sub.anchor,
             )
         )
         total_ones += sub.ones_count
@@ -1337,6 +1520,7 @@ def inspect_nnc(
         any_zero_rle = any_zero_rle or sub.zero_rle
         any_reused = any_reused or sub.reused_dict
         entropy_modes.add(sub.entropy_coding)
+        anchor_modes.add(sub.anchor)
 
         if all_intervals is not None and sub.intervals is not None:
             if not all_intervals:
@@ -1347,6 +1531,9 @@ def inspect_nnc(
 
     entropy_summary: EntropyMode = (
         next(iter(entropy_modes)) if len(entropy_modes) == 1 else "mixed"  # type: ignore[assignment]
+    )
+    anchor_summary: AnchorSummary = (
+        next(iter(anchor_modes)) if len(anchor_modes) == 1 else "mixed"  # type: ignore[assignment]
     )
     compressed_bytes = len(payload)
     ratio = (compressed_bytes / total_reconstructed) if total_reconstructed else 0.0
@@ -1371,4 +1558,5 @@ def inspect_nnc(
         chunk_count=len(summaries),
         chunks=summaries,
         reused_dict=any_reused,
+        anchor=anchor_summary,
     )

@@ -50,6 +50,7 @@ Both `./nnc-cli` (Go) and `python3 -m nnc` (Python) expose the same four subcomm
 | :--- | :--- | :--- |
 | `-o`, `--output` | `<input>.nnc` | Output `.nnc` file path |
 | `--bit-order` | `msb` | Bit ordering within each byte (`msb` or `lsb`) |
+| `--anchor` | `auto` | Interval anchor selection (`auto`, `ones`, or `zeros`) |
 | `--chunk-size` | `32768` | Streaming chunk size in bytes (`0` disables chunking) |
 | `--min-pair-count` | `3` | Minimum non-overlapping pair frequency to tokenize in Stage 3 |
 | `--max-merges` | unlimited | Cap on Stage 3 dictionary pair merges |
@@ -87,8 +88,8 @@ If `-o` / `--output` is omitted, `.nnc` is stripped (or `.out` is appended if th
 # Run built-in synthetic workloads (MSB)
 ./nnc-cli benchmark
 
-# Sweep bit orders and min-pair-count thresholds
-./nnc-cli benchmark --bit-orders msb,lsb --min-pair-counts 2,3,4
+# Sweep bit orders, anchor modes, and min-pair-count thresholds
+./nnc-cli benchmark --bit-orders msb,lsb --anchors auto,ones,zeros --min-pair-counts 2,3,4
 
 # Benchmark specific files alongside synthetic datasets with JSON output
 ./nnc-cli benchmark path/to/file.bin --synthetic --chunk-size 8192 --json
@@ -102,14 +103,14 @@ NNC processes each chunk (`<= 32 KiB` by default) in four stages (with an early 
 
 1. **Early Incompressibility Pre-Check (when raw fallback is enabled):**
    For chunks `>= 256` bytes, NNC computes order-0 byte Shannon entropy and 2-byte bigram uniqueness across up to 4 KB sampled from the head and tail. Only chunks with both high byte entropy (`>= 7.75` bits/byte) **and** high bigram uniqueness (`>= 94%`) skip directly to raw storage (`FLAG_RAW`, `+5` bytes framing), avoiding wasted tokenization on random/encrypted inputs while still compressing uniform periodic data like `bytes(range(256)) * N`.
-2. **Stage 1 & Stage 2 — Count of `1`s & Zero-Intervals:**
-   Counts total `1`-bits (`N`) and extracts `N + 1` non-negative intervals representing leading `0`s before the first `1`, `0`s between consecutive `1`s, and trailing `0`s after the final `1` (exact invariant: `N + sum(intervals) == 8 * len(bytes)`). A single-pass $O(N)$ heuristic selects the bijective zero-run-length pre-pass (`FLAG_ZERO_RLE`) whenever consecutive `0`s collapse at least `5%` of the interval stream.
+2. **Stage 1 & Stage 2 — Adaptive `0`/`1` Anchor & Intervals:**
+   Counts total `1`-bits (`N`) and selects whether to anchor on `1`-bits (`0`-intervals) or `0`-bits (`1`-intervals via bitwise inversion `^ 0xFF` and `FLAG_ZERO_ANCHOR = 0x40`). Under `--anchor auto`, NNC picks the minority bit on the first chunk and applies `40%–60%` hysteresis on subsequent chunks to preserve dictionary reuse on near-50/50 streams. It then extracts `A + 1` non-negative intervals (`A + sum(intervals) == 8 * len(bytes)`), and a single-pass $O(A)$ heuristic selects the bijective zero-run-length pre-pass (`FLAG_ZERO_RLE`) whenever consecutive `0`s collapse at least `5%` of the interval stream.
 3. **Stage 3 — Iterative Sequence Pairing (Re-Pair / BPE) & Dictionary Reuse:**
-   Unique interval values are frequency-ranked into `base_intervals[0..U-1]`. A flat-array Larsson–Moffat Re-Pair engine (doubly-linked position chains, open-addressed pair hash table, and bucketed priority queue) repeatedly replaces the most frequent non-overlapping adjacent pair `(a, b)` with token `U + k` whenever `count >= min_pair_count` and stream bit savings exceed the dictionary entry's varint cost. In chunked streams, subsequent chunks reuse the prior chunk's dictionary (`FLAG_REUSE_DICT = 0x20`) by replaying `pair_dictionary` directly in one pass when it achieves strong token reduction.
+   Unique interval values are frequency-ranked into `base_intervals[0..U-1]`. A flat-array Larsson–Moffat Re-Pair engine (doubly-linked position chains, open-addressed pair hash table, and bucketed priority queue) repeatedly replaces the most frequent non-overlapping adjacent pair `(a, b)` with token `U + k` whenever `count >= min_pair_count` and stream bit savings exceed the dictionary entry's varint cost. In chunked streams, subsequent chunks reuse the prior chunk's dictionary (`FLAG_REUSE_DICT = 0x20`) by replaying `pair_dictionary` directly in one pass when anchor, `FLAG_ZERO_RLE`, and token reduction align.
 4. **Stage 4 — `NNC1` Serialization, Entropy Coding & Adaptive Chunking:**
-   Writes magic `NNC1`, flags (`LSB`, `RAW`, `HUFFMAN`, `ZERO_RLE`, `CHUNKED`, `REUSE_DICT`), `ones_count`, `base_intervals`, `pair_dictionary`, and the `token_stream` using whichever is smaller: fixed `ceil(log2(U + D))`-bit packing or Canonical Huffman (`FLAG_HUFFMAN`). Multi-chunk files stream in `O(chunk_size)` memory as length-prefixed `NNC1` blocks terminated by `0x00`, splitting early at `2 KiB` compressible ↔ incompressible window transitions.
+   Writes magic `NNC1`, flags (`LSB`, `RAW`, `HUFFMAN`, `ZERO_RLE`, `CHUNKED`, `REUSE_DICT`, `ZERO_ANCHOR`), `anchor_count`, `base_intervals`, `pair_dictionary`, and the `token_stream` using whichever is smaller: fixed `ceil(log2(U + D))`-bit packing or Canonical Huffman (`FLAG_HUFFMAN`). Multi-chunk files stream in `O(chunk_size)` memory as length-prefixed `NNC1` blocks terminated by `0x00`, splitting early at `2 KiB` compressible ↔ incompressible transitions and (under `--anchor auto`) `1`-sparse (`<= 35%`) ↔ `0`-sparse (`>= 65%`) density flips.
 
-**Decompression** reverses the pipeline: it reads the `NNC1` header and flags, decodes the Huffman or bit-packed token stream, expands pair tokens bottom-up/iteratively into intervals (inverting zero-RLE if flagged), validates `len(intervals) == ones_count + 1` and byte alignment, and emits `intervals[i]` zero-bits followed by a `1`-bit.
+**Decompression** reverses the pipeline: it reads the `NNC1` header and flags, decodes the Huffman or bit-packed token stream, expands pair tokens bottom-up/iteratively into intervals (inverting zero-RLE if flagged), validates `len(intervals) == anchor_count + 1` and byte alignment, emits `intervals[i]` run-bits followed by an anchor bit, and bitwise-inverts the chunk (`^ 0xFF`) if `FLAG_ZERO_ANCHOR` is set.
 
 ---
 
@@ -119,35 +120,38 @@ All benchmarks below were measured on `darwin/amd64` (`go1.27.5`) using subproce
 
 ### Datasets (`131,072` bytes each)
 - **`sparse_128k`**: `(0x00 * 31 + 0x01) * 4096` (sparse `1`-bits).
+- **`sparse_zeros_128k`**: `(0xFF * 31 + 0xFE) * 4096` (sparse `0`-bits / `1`-dense counterpart).
 - **`text_128k`**: Repeated 81-byte English phrase truncated to 128 KB.
 - **`mixed_128k`**: 48 KB repetitive text + 32 KB `0x00` + 48 KB pseudo-random bytes (heterogeneous file).
 - **`random_128k`**: Deterministic pseudo-random bytes (`incompressible`).
 
 ### Compression Size & Ratio
 
-| Program | `sparse_128k` | `text_128k` | `mixed_128k` | `random_128k` |
-| :--- | ---: | ---: | ---: | ---: |
-| **`nnc-cli` (8K chunks)** | 229 B (`0.002`) | 1,500 B (`0.011`) | 49,665 B (`0.379`) | 131,190 B (`1.001`) |
-| **`nnc-cli` (32K chunks)** | **81 B (`0.001`)** | **523 B (`0.004`)** | 49,537 B (`0.378`) | 131,110 B (`1.000`) |
-| **`gzip -9`** | 356 B (`0.003`) | 551 B (`0.004`) | 49,714 B (`0.379`) | 131,130 B (`1.000`) |
-| **`bzip2 -9`** | 49 B (`0.000`) | 278 B (`0.002`) | 49,992 B (`0.381`) | 132,050 B (`1.007`) |
-| **`xz`** | 164 B (`0.001`) | 240 B (`0.002`) | 50,012 B (`0.382`) | 131,148 B (`1.001`) |
-| **`zstd`** | **29 B (`0.000`)** | **90 B (`0.001`)** | **49,220 B (`0.376`)** | **131,085 B (`1.000`)** |
-| **`lz4`** | 552 B (`0.004`) | 626 B (`0.005`) | 49,734 B (`0.379`) | 131,091 B (`1.000`) |
+| Program | `sparse_128k` | `sparse_zeros_128k` | `text_128k` | `mixed_128k` | `random_128k` |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| **`nnc-cli` (8K chunks)** | 229 B (`0.002`) | 229 B (`0.002`) | 1,500 B (`0.011`) | 49,665 B (`0.379`) | 131,190 B (`1.001`) |
+| **`nnc-cli` (32K chunks)** | **81 B (`0.001`)** | **81 B (`0.001`)** | **523 B (`0.004`)** | 49,537 B (`0.378`) | 131,110 B (`1.000`) |
+| **`nnc-cli` (32K, `--anchor ones`)** | 81 B (`0.001`) | 101 B (`0.001`) | 523 B (`0.004`) | 49,537 B (`0.378`) | 131,110 B (`1.000`) |
+| **`gzip -9`** | 356 B (`0.003`) | 356 B (`0.003`) | 551 B (`0.004`) | 49,714 B (`0.379`) | 131,130 B (`1.000`) |
+| **`bzip2 -9`** | 49 B (`0.000`) | 48 B (`0.000`) | 278 B (`0.002`) | 49,992 B (`0.381`) | 132,050 B (`1.007`) |
+| **`xz`** | 164 B (`0.001`) | 164 B (`0.001`) | 240 B (`0.002`) | 50,012 B (`0.382`) | 131,148 B (`1.001`) |
+| **`zstd`** | **32 B (`0.000`)** | **32 B (`0.000`)** | **93 B (`0.001`)** | **49,223 B (`0.376`)** | **131,088 B (`1.000`)** |
+| **`lz4`** | 552 B (`0.004`) | 552 B (`0.004`) | 626 B (`0.005`) | 49,734 B (`0.379`) | 131,091 B (`1.000`) |
 
-### Compression & Decompression Time (ms, subprocess wall time)
+### Compression & Decompression Time (ms, median subprocess wall time)
 
-| Program | `sparse_128k` (C / D) | `text_128k` (C / D) | `mixed_128k` (C / D) | `random_128k` (C / D) |
-| :--- | ---: | ---: | ---: | ---: |
-| **`nnc-cli` (8K)** | 9.6 / 7.8 | 52.8 / 18.8 | 28.5 / 12.8 | 9.1 / 8.2 |
-| **`nnc-cli` (32K)** | 8.8 / 7.7 | 58.2 / 18.7 | 33.4 / 13.1 | 8.8 / 8.1 |
-| **`gzip -9`** | 5.6 / 5.4 | 5.5 / 4.8 | 6.9 / 5.2 | 7.9 / 5.4 |
-| **`bzip2 -9`** | 9.8 / 7.3 | 31.3 / 8.0 | 27.3 / 9.8 | 22.6 / 13.5 |
-| **`xz`** | 19.1 / 6.5 | 10.0 / 6.5 | 25.4 / 8.4 | 39.7 / 7.6 |
-| **`zstd`** | 8.5 / 7.2 | 8.4 / 7.4 | 8.8 / 7.1 | 9.4 / 7.5 |
-| **`lz4`** | 6.1 / 6.0 | 5.8 / 6.5 | 5.7 / 6.2 | 5.7 / 6.2 |
+| Program | `sparse_128k` (C / D) | `sparse_zeros_128k` (C / D) | `text_128k` (C / D) | `mixed_128k` (C / D) | `random_128k` (C / D) |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| **`nnc-cli` (8K)** | 9.7 / 8.1 | 9.9 / 8.2 | 51.5 / 18.4 | 28.7 / 12.6 | 8.9 / 8.0 |
+| **`nnc-cli` (32K)** | 10.9 / 9.4 | 9.2 / 7.8 | 65.8 / 22.3 | 33.2 / 13.4 | 8.7 / 8.0 |
+| **`nnc-cli` (32K, `--anchor ones`)** | 10.9 / 9.4 | 26.9 / 25.4 | 65.8 / 22.3 | 33.2 / 13.4 | 8.7 / 8.0 |
+| **`gzip -9`** | 7.6 / 7.3 | 5.9 / 5.3 | 5.8 / 5.2 | 6.5 / 5.2 | 8.1 / 5.1 |
+| **`bzip2 -9`** | 14.4 / 10.7 | 14.0 / 9.2 | 35.0 / 8.5 | 29.8 / 10.4 | 21.7 / 13.5 |
+| **`xz`** | 25.9 / 10.6 | 26.0 / 10.2 | 9.9 / 7.1 | 34.3 / 10.6 | 43.9 / 8.7 |
+| **`zstd`** | 11.1 / 10.8 | 7.4 / 7.2 | 10.7 / 10.0 | 7.5 / 7.3 | 7.7 / 8.1 |
+| **`lz4`** | 6.4 / 8.0 | 5.9 / 6.9 | 10.4 / 10.3 | 6.0 / 6.6 | 6.2 / 6.8 |
 
-*(Go microbenchmarks via `go test -bench=. ./internal/nnc` measure `45.4 ms/op` for `BenchmarkText128K` and `23.0 ms/op` for `BenchmarkMixed128K`; 4 KB synthetic benchmarks run in `0.01–1.72 ms` tokenize and `0.00–0.58 ms` decompress.)*
+*(Go microbenchmarks via `go test -bench=. ./internal/nnc` measure `47.6 ms/op` for `BenchmarkText128K` and `25.3 ms/op` for `BenchmarkMixed128K`; 4 KB synthetic benchmarks under default `--anchor auto` run in `0.00–2.27 ms` tokenize and `0.00–0.23 ms` decompress.)*
 
 ---
 
@@ -155,20 +159,20 @@ All benchmarks below were measured on `darwin/amd64` (`go1.27.5`) using subproce
 
 | Dimension | NNC (`NNC1`) | `gzip` / `zstd` / `lz4` / `xz` | `bzip2` |
 | :--- | :--- | :--- | :--- |
-| **Input representation** | Bit-level `1`-count + `N + 1` zero-intervals (+ optional zero-RLE) | Byte-oriented sliding window | Byte-oriented blocks (BWT + Move-to-Front) |
+| **Input representation** | Adaptive bit-level `0`/`1` minority anchor + `A + 1` intervals (+ optional zero-RLE) | Byte-oriented sliding window | Byte-oriented blocks (BWT + Move-to-Front) |
 | **Redundancy model** | Context-free binary pair grammar (Re-Pair / BPE) stored explicitly in each chunk | LZ77 `(distance, length)` back-references (plus match-finder chains/trees) | Burrows-Wheeler block sorting + zero-run-length encoding |
 | **Entropy coder** | Canonical Huffman (or fixed-width bit-packing when smaller) | Huffman (`gzip`), Huffman + FSE/tANS (`zstd`), Range coder (`xz`), raw (`lz4`) | Huffman tables |
 | **Incompressible handling** | Early Shannon entropy + bigram pre-check → `FLAG_RAW` (`+5 B`/chunk) | Uncompressed/stored block fallback | Raw/fallback block |
 
 ### Key Implementation Trade-offs
-1. **Bit-level decomposition removes byte alignment:**
-   On sparse or homogeneous bitstreams (`all_zeros`, `all_ones`, `sparse_128k`), NNC beats `lz4`, `gzip -9`, and `xz` (**`81 B`** vs `164–552 B` on `sparse_128k`) because zero-intervals directly encode bit geometry. Conversely, on general byte-aligned text/structs (`text_128k`, prose), each byte contains ~3–5 `1`-bits, expanding `B` bytes into `3B–5B` intervals before Stage 3 must spend dictionary entries reconstructing byte boundaries.
+1. **Adaptive minority-bit anchoring symmetrizes `0`-sparse and `1`-sparse streams:**
+   On both `sparse_128k` (`1`-sparse) and `sparse_zeros_128k` (`0`-sparse), `--anchor auto` produces **`81 B`** (`0.001`)—beating `xz` (`164 B`), `gzip -9` (`356 B`), and `lz4` (`552 B`). Selecting `0`-anchor on `sparse_zeros_128k` cuts compression time **~2.9×** (`9.2 ms` vs `26.9 ms`), decompression time **~3.3×** (`7.8 ms` vs `25.4 ms`), and output size **20%** (`81 B` vs `101 B`) compared to forced `--anchor ones`. Conversely, on general byte-aligned text/structs (`text_128k`, prose), each byte contains ~3–5 `1`-bits, expanding `B` bytes into `3B–5B` intervals before Stage 3 must spend dictionary entries reconstructing byte boundaries.
 2. **Explicit grammar tree vs. LZ77 pointers:**
-   LZ77 copies an entire repeated multi-byte phrase with a single `(offset, length)` token and zero dictionary header. NNC's Re-Pair builds a binary pair-tree dictionary (`(left, right)` entries) on the first chunk (`58.2 ms` across `text_128k` in Go) and replays it on subsequent chunks via `FLAG_REUSE_DICT` (`523 B` total on `text_128k`—smaller than `gzip -9`'s `551 B` and `lz4`'s `626 B`—with `18.7 ms` decompression).
+   LZ77 copies an entire repeated multi-byte phrase with a single `(offset, length)` token and zero dictionary header. NNC's Re-Pair builds a binary pair-tree dictionary (`(left, right)` entries) on the first chunk (`65.8 ms` across `text_128k` in Go) and replays it on subsequent chunks via `FLAG_REUSE_DICT` (`523 B` total on `text_128k`—smaller than `gzip -9`'s `551 B` and `lz4`'s `626 B`—with `22.3 ms` decompression).
 3. **Transition-aware chunking helps heterogeneous data:**
-   On `mixed_128k`, `2 KiB` transition detection flushes compressible text/zeros cleanly before the 48 KB random tail enters `FLAG_RAW`, achieving `49,537 B` (`0.378`) in `33.4 ms` at `32K` max chunks—beating `gzip -9` (`49,714 B`), `lz4` (`49,734 B`), `bzip2 -9` (`49,992 B`), and `xz` (`50,012 B`). On `text_128k`, `32K` chunks + `FLAG_REUSE_DICT` beat `8K` chunks `2.9×` (`523 B` vs `1,500 B`).
+   On `mixed_128k`, `2 KiB` transition detection flushes compressible text/zeros cleanly before the 48 KB random tail enters `FLAG_RAW`, achieving `49,537 B` (`0.378`) in `33.2 ms` at `32K` max chunks—beating `gzip -9` (`49,714 B`), `lz4` (`49,734 B`), `bzip2 -9` (`49,992 B`), and `xz` (`50,012 B`). On `text_128k`, `32K` chunks + `FLAG_REUSE_DICT` beat `8K` chunks `2.9×` (`523 B` vs `1,500 B`).
 4. **Fast incompressible detection:**
-   Because the entropy + bigram pre-check avoids building the interval doubly-linked list and pair heap on random chunks, `nnc-cli` processes `random_128k` in `8.8 ms` (`131,110 B`)—matching `gzip -9` (`7.9 ms` / `131,130 B`) and `zstd` (`9.4 ms` / `131,085 B`) and outperforming `bzip2 -9` (`22.6 ms` / `132,050 B`) and `xz` (`39.7 ms` / `131,148 B`).
+   Because the entropy + bigram pre-check avoids building the interval doubly-linked list and pair heap on random chunks, `nnc-cli` processes `random_128k` in `8.7 ms` (`131,110 B`)—matching `gzip -9` (`8.1 ms` / `131,130 B`) and `zstd` (`7.7 ms` / `131,088 B`) and outperforming `bzip2 -9` (`21.7 ms` / `132,050 B`) and `xz` (`43.9 ms` / `131,148 B`).
 
 ---
 

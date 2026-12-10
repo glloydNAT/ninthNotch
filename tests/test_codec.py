@@ -5,8 +5,14 @@ from pathlib import Path
 
 from nnc.bitstream import extract_ones_and_intervals
 from nnc.codec import (
+    FLAG_CHUNKED,
+    FLAG_RAW,
+    FLAG_RESERVED_MASK,
+    FLAG_REUSE_DICT,
+    FLAG_ZERO_ANCHOR,
     MAGIC,
     NNCFormatError,
+    choose_anchor,
     compress_bytes,
     compress_bytes_with_stats,
     compress_file,
@@ -198,16 +204,21 @@ class TestCodec(unittest.TestCase):
         with self.assertRaises(NNCFormatError):
             decompress_bytes(b"BAD1\x00\x00")
 
-        # Reserved flag bits set
+        # Reserved flag bits set (0x80)
         bad_flags = bytearray(valid)
-        bad_flags[4] = 0x20
+        bad_flags[4] = FLAG_RESERVED_MASK
         with self.assertRaises(NNCFormatError):
             decompress_bytes(bytes(bad_flags))
 
-        # Raw fallback combined with compression flags is invalid
-        bad_raw = bytearray(MAGIC + b"\x06hello")
+        # Raw fallback combined with compression flags (including FLAG_ZERO_ANCHOR) is invalid
+        for bad_flag in (0x06, FLAG_RAW | FLAG_ZERO_ANCHOR):
+            bad_raw = bytearray(MAGIC + bytes([bad_flag]) + b"hello")
+            with self.assertRaises(NNCFormatError):
+                decompress_bytes(bytes(bad_raw))
+
+        # Outer chunked header with FLAG_ZERO_ANCHOR is invalid
         with self.assertRaises(NNCFormatError):
-            decompress_bytes(bytes(bad_raw))
+            decompress_bytes(MAGIC + bytes([FLAG_CHUNKED | FLAG_ZERO_ANCHOR]) + b"\x05NNC1\x00\x00")
 
         # Truncated payload
         with self.assertRaises(NNCFormatError):
@@ -222,6 +233,100 @@ class TestCodec(unittest.TestCase):
         bad_ones.extend(b"\x05\x01\x00\x00\x01\x00")  # ones_count=5, but only 1 interval
         with self.assertRaises(NNCFormatError):
             decompress_bytes(bytes(bad_ones))
+
+    def test_adaptive_zero_and_one_anchor_modes(self) -> None:
+        sparse_zeros = (b"\xff" * 31 + b"\xfe") * 16
+        inverted_text = bytes(b ^ 0xFF for b in (b"Zero anchor NNC test! " * 60))
+        for sample in (b"\xff" * 512, sparse_zeros, inverted_text):
+            for order in ("msb", "lsb"):
+                p_auto, m_auto = compress_bytes_with_stats(
+                    sample, bit_order=order, anchor="auto"
+                )
+                p_zeros, m_zeros = compress_bytes_with_stats(
+                    sample, bit_order=order, anchor="zeros"
+                )
+                p_ones, m_ones = compress_bytes_with_stats(
+                    sample, bit_order=order, anchor="ones"
+                )
+                self.assertEqual(m_auto.anchor, "zeros")
+                self.assertEqual(m_zeros.anchor, "zeros")
+                self.assertEqual(m_ones.anchor, "ones")
+                self.assertEqual(p_auto, p_zeros)
+                self.assertTrue(p_auto[4] & FLAG_ZERO_ANCHOR)
+                self.assertFalse(p_ones[4] & FLAG_ZERO_ANCHOR)
+                self.assertEqual(decompress_bytes(p_auto), sample)
+                self.assertEqual(decompress_bytes(p_ones), sample)
+
+                rep_auto = inspect_nnc(p_auto, include_intervals=True)
+                self.assertEqual(rep_auto.anchor, "zeros")
+                self.assertEqual(rep_auto.ones_count, m_auto.ones_count)
+                self.assertEqual(len(rep_auto.intervals), rep_auto.ones_count + 1)
+
+        # 128K sparse-zeros should match 1-anchor sparse_128k compactness via auto + dict reuse
+        sparse_zeros_128k = (b"\xff" * 31 + b"\xfe") * 4096
+        sz_payload, sz_metrics = compress_bytes_with_stats(sparse_zeros_128k, chunk_size=32768)
+        self.assertEqual(sz_metrics.anchor, "zeros")
+        self.assertLess(len(sz_payload), 150)
+        self.assertEqual(decompress_bytes(sz_payload), sparse_zeros_128k)
+
+    def test_anchor_hysteresis_preserves_dict_reuse(self) -> None:
+        # 4-bit-ones-per-byte (0x0F -> 50%) vs 3-bit (0x07 -> 37.5%) vs 5-bit (0x1F -> 62.5%)
+        from nnc.codec import _DictState
+
+        self.assertFalse(choose_anchor(450, 1000, "auto", None))
+        self.assertTrue(choose_anchor(550, 1000, "auto", None))
+
+        dict_ones = _DictState(zero_rle=False, zero_anchor=False, base_intervals=[0], pair_dictionary=[])
+        self.assertFalse(choose_anchor(550, 1000, "auto", dict_ones))  # <= 60%, keeps 1-anchor
+        self.assertTrue(choose_anchor(601, 1000, "auto", dict_ones))   # > 60%, flips to 0-anchor
+
+        dict_zeros = _DictState(zero_rle=False, zero_anchor=True, base_intervals=[0], pair_dictionary=[])
+        self.assertTrue(choose_anchor(450, 1000, "auto", dict_zeros))   # 55% 0s <= 60%, keeps 0-anchor
+        self.assertFalse(choose_anchor(399, 1000, "auto", dict_zeros))  # 60.1% 0s > 60%, flips to 1-anchor
+
+        # End-to-end chunked near-50/50 alternating chunks sharing the same non-RLE interval alphabet:
+        # 0x51 (3 ones = 37.5%), 0x5B (5 ones = 62.5%) -> zero_rle stays False
+        # c0: ~47.1% 1s -> 1-anchor; c1: ~52.9% 1s -> hysteresis keeps 1-anchor & reuses chunk 0's dict!
+        unit0 = b"\x51\x5b" * 16 + b"\x51\x51" * 8 + b"\x5b\x5b" * 2
+        unit1 = b"\x51\x5b" * 16 + b"\x5b\x5b" * 8 + b"\x51\x51" * 2
+        c0 = (unit0 * 200)[:8192]
+        c1 = (unit1 * 200)[:8192]
+        payload, metrics = compress_bytes_with_stats(c0 + c1, chunk_size=8192, anchor="auto")
+        self.assertEqual(metrics.mode, "chunked")
+        self.assertEqual(metrics.anchor, "ones")
+        rep = inspect_nnc(payload)
+        self.assertTrue(rep.reused_dict)
+        self.assertEqual(decompress_bytes(payload), c0 + c1)
+
+    def test_density_flip_window_splitting(self) -> None:
+        # 16K of 0x00 followed by 16K of 0xFF inside 32K max chunk size should split at 16K
+        data = (b"\x00" * 16384) + (b"\xff" * 16384)
+        payload, metrics = compress_bytes_with_stats(data, chunk_size=32768, anchor="auto")
+        self.assertEqual(metrics.mode, "chunked")
+        self.assertEqual(metrics.chunk_count, 2)
+        self.assertEqual(metrics.anchor, "mixed")
+        self.assertLess(len(payload), 64)
+        self.assertEqual(decompress_bytes(payload), data)
+
+        rep = inspect_nnc(payload, include_intervals=True)
+        assert rep.chunks is not None
+        self.assertEqual(rep.chunks[0].anchor, "ones")
+        self.assertEqual(rep.chunks[1].anchor, "zeros")
+        expected_ones, expected_intervals = extract_ones_and_intervals(data, bit_order="msb")
+        self.assertEqual(rep.ones_count, expected_ones)
+        self.assertEqual(rep.intervals, expected_intervals)
+
+        # Streaming file path must produce identical chunk split and bytes
+        with tempfile.TemporaryDirectory() as tmp:
+            in_p = Path(tmp) / "flip.bin"
+            nnc_p = Path(tmp) / "flip.nnc"
+            out_p = Path(tmp) / "flip.out"
+            in_p.write_bytes(data)
+            fm = compress_file(in_p, nnc_p, chunk_size=32768, anchor="auto")
+            self.assertEqual(fm.chunk_count, 2)
+            self.assertEqual(nnc_p.read_bytes(), payload)
+            decompress_file(nnc_p, out_p)
+            self.assertEqual(out_p.read_bytes(), data)
 
 
 if __name__ == "__main__":
